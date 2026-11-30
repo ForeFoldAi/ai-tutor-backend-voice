@@ -168,6 +168,8 @@ export class RagClient {
     if (opts.fillerPhrasePlayed) body.filler_phrase_played = opts.fillerPhrasePlayed;
     if (opts.affectTrajectory?.length) body.affect_trajectory = opts.affectTrajectory;
     if (opts.imageIds?.length) body.image_ids = opts.imageIds;
+    // "Keep it short" holds for the session; FastAPI only honours it when it is sent.
+    if (opts.prefersShort) body.prefers_short = true;
 
     let answer = "";
     const retrievedIds: string[] = [];
