@@ -25,7 +25,7 @@ export class EdgeTtsProvider implements ITTSProvider {
     text: string,
     token = "",
   ): Promise<{ pcm: Float32Array; sampleRate: number }> {
-    const spoken = text.replace(/[*#_]/g, " ").replace(/\s+/g, " ").trim();
+    const spoken = toSpeakable(text);
     if (!spoken) return { pcm: new Float32Array(0), sampleRate: 16000 };
 
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -58,4 +58,21 @@ function pcmToFloat(buf: Buffer): Float32Array {
   const out = new Float32Array(n);
   for (let i = 0; i < n; i++) out[i] = buf.readInt16LE(i * 2) / 0x8000;
   return out;
+}
+
+/** Markdown / list / LaTeX markers out, words in: the student hears prose, not symbols. */
+export function toSpeakable(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
+    .replace(/\$\$?([^$]+)\$\$?/g, "$1")
+    .replace(/\\(?:frac|dfrac)\{([^}]*)\}\{([^}]*)\}/g, "$1 over $2")
+    .replace(/\^\{?2\}?(?![0-9])/g, " squared")
+    .replace(/\^\{?3\}?(?![0-9])/g, " cubed")
+    .replace(/[*#_~>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }

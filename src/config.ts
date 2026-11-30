@@ -51,6 +51,13 @@ export const config = {
   llmBaseUrl: env("LLM_BASE_URL", "https://api.mistral.ai/v1").replace(/\/$/, ""),
   llmApiKey: env("LLM_API_KEY") || env("MISTRAL_API_KEY"),
   llmModel: env("LLM_MODEL", "ministral-8b-latest"),
+  /**
+   * Used when the primary LLM is down (no billing, revoked key, rate limit, outage).
+   * Any OpenAI-compatible endpoint, e.g. Nemotron 3 Ultra via OpenRouter or NVIDIA NIM.
+   */
+  llmFallbackBaseUrl: env("LLM_FALLBACK_BASE_URL").replace(/\/$/, ""),
+  llmFallbackApiKey: env("LLM_FALLBACK_API_KEY"),
+  llmFallbackModel: env("LLM_FALLBACK_MODEL"),
   /** Orchestration LLM calls (grade, quiz, recall, summary). */
   llmTimeoutMs: envInt("LLM_TIMEOUT_MS", 10000),
   /** FastAPI RAG: max wait for the response to start (headers), and for each stream chunk after. */
@@ -81,7 +88,7 @@ export const config = {
    * Silence that ends a student turn. Kept short so replies start sooner; a student who
    * pauses longer mid-question is caught by VAD_MERGE_MS instead of being cut off.
    */
-  vadHangMs: envInt("VAD_HANG_MS", 1000),
+  vadHangMs: envInt("VAD_HANG_MS", 800),
   /**
    * Speech resumed this soon after a turn ended, before any reply audio, joins that turn.
    * Counted after the VAD_HANG_MS silence, so 3000 tolerates a ~4 s mid-sentence pause; longer
@@ -95,7 +102,7 @@ export const config = {
   /** Shared secret with FastAPI VOICE_INTERNAL_TOKEN — STT/TTS without a student JWT. */
   voiceInternalToken: env("VOICE_INTERNAL_TOKEN"),
   /** Short cached "let me think" audio played while a slow turn is still working. */
-  thinkingFiller: envBool("VOICE_THINKING_FILLER", false),
+  thinkingFiller: envBool("VOICE_THINKING_FILLER", true),
   fillerDelayMs: envInt("VOICE_FILLER_DELAY_MS", 700),
   fillerMaxDurationMs: envInt("VOICE_FILLER_MAX_DURATION_MS", 2500),
   fillerMaxPerSession: envInt("VOICE_FILLER_MAX_PER_SESSION", 20),
