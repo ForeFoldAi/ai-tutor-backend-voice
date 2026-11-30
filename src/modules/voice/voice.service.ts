@@ -78,6 +78,8 @@ type Live = {
   preroll: Int16Array[];
   /** Figure URLs already shown this connection — the same figure every turn is clutter. */
   shownImages: Set<string>;
+  /** Last interactive panel sent on this call, so the same panel isn't re-sent every turn. */
+  lastPanelKey?: string;
   abort: AbortController;
   emit: Emit;
   emitPcm?: EmitPcm;
@@ -576,10 +578,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       .find((t) => t.role === "assistant")?.content || "";
     const unsure = isLowConfidenceShort(text, confidence, config.sttMinShortConfidence);
     if (unsure) voiceLog("utterance_dropped", { sessionId, sttConfidence: confidence });
-    if (!text || unsure || !isMeaningfulTranscript(text) || isLikelyEcho(text, lastAssistant)) {
+    const echo = !!text && isLikelyEcho(text, lastAssistant);
+    if (!text || unsure || !isMeaningfulTranscript(text) || echo) {
+      if (echo) voiceLog("utterance_dropped", { sessionId, dropReason: "echo" });
       session.state = "LISTENING";
       await this.memory.save(session);
       live?.emit("ai_stopped_processing");
+      // Real speech was heard but not used: say so, or the student repeats blindly.
+      if (text && (unsure || echo)) live?.emit("utterance_ignored", { reason: echo ? "echo" : "unclear" });
       return;
     }
     await this.runTurn(sessionId, text, t0);
@@ -1470,6 +1476,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   /** Same barge-in rule as figures: keep panels on a heard answer; drop if the turn never started. */
   private panelTurnOk(live: Live | undefined, speech: SpeechStream, signal?: AbortSignal): boolean {
     if (!live) return false;
+    // The opening greeting is not a question: "Ready to dive into Quadrilaterals?" got a full panel.
+    if (!live.turnUtterance) return false;
     if (speech.dispatched === 0 && !turnStillActive(signal, speech.turnId, live.turnId)) return false;
     return true;
   }
@@ -1482,6 +1490,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     cleanAnswer: string,
   ): void {
     if (!this.panelTurnOk(live, speech, signal) || !lesson) return;
+    if (!freshPanel(live!, "math", lesson)) return;
     live!.emit("math_lesson", {
       lesson,
       clean_answer: cleanAnswer || "",
@@ -1497,6 +1506,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     cleanAnswer: string,
   ): void {
     if (!this.panelTurnOk(live, speech, signal) || !experiment) return;
+    if (!freshPanel(live!, "science", experiment)) return;
     live!.emit("science_experiment", {
       experiment,
       clean_answer: cleanAnswer || "",
@@ -1773,6 +1783,24 @@ export function setQuiz(session: VoiceSession, quiz: QuizItem[]): void {
 }
 
 const MAX_SESSION_FIGURES = 10;
+
+/**
+ * False when this call's previous panel was the same one (same type and starting setup): seven
+ * answers about quadrilaterals each re-sent an identical panel. A different shape or lab is new.
+ */
+export function freshPanel(live: { lastPanelKey?: string }, kind: string, panel: Record<string, unknown>): boolean {
+  const viz = ((panel.visualization as Record<string, unknown>) || panel) as Record<string, unknown>;
+  const key = JSON.stringify([
+    kind,
+    viz.visualizationType ?? viz.experimentType ?? panel.experimentType ?? "",
+    viz.initialShape ?? "",
+    viz.showDiagonals ?? false,
+    (viz.sliders as Array<Record<string, unknown>> | undefined)?.map((s) => s.default) ?? [],
+  ]);
+  if (live.lastPanelKey === key) return false;
+  live.lastPanelKey = key;
+  return true;
+}
 
 function rememberFigures(session: VoiceSession, images: RagRelatedImage[]): void {
   session.figures = mergeImages(session.figures ?? [], images).slice(-MAX_SESSION_FIGURES);

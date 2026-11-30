@@ -168,19 +168,32 @@ export function stripLeadIn(text: string): string {
   return out ? out.charAt(0).toUpperCase() + out.slice(1) : (text || "").trim();
 }
 
-/** True when STT mostly repeats the tutor's last spoken line (speaker echo). */
+function echoWords(text: string): string[] {
+  return junkKey(text)
+    .replace(/[^a-z0-9' ]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * True when STT is the tutor's own line coming back through the speaker: a
+ * near-verbatim run of the last answer, not just the same topic words.
+ * (Word overlap alone dropped real follow-ups — "What are the properties of a
+ * parallelogram?" after an answer about parallelograms — so students had to
+ * repeat themselves many times. The client already mutes the mic while the
+ * tutor is audible; this only catches the leak that slips past.)
+ */
 export function isLikelyEcho(user: string, assistant: string): boolean {
-  const u = junkKey(user);
-  const a = junkKey(assistant);
-  if (u.length < 12 || a.length < 12) return false;
-  if (a.includes(u)) return true;
-  const probe = a.slice(0, Math.min(80, a.length));
-  if (probe.length >= 24 && u.includes(probe)) return true;
-  const uw = u.split(" ").filter((w) => w.length > 2);
-  if (uw.length < 4) return false;
-  const aset = new Set(a.split(" ").filter((w) => w.length > 2));
-  const hit = uw.filter((w) => aset.has(w)).length;
-  return hit / uw.length >= 0.7;
+  const uw = echoWords(user);
+  const aw = echoWords(assistant);
+  if (uw.length < 4 || aw.length < 4) return false;
+  const a = ` ${aw.join(" ")} `;
+  if (uw.length >= 5 && a.includes(` ${uw.join(" ")} `)) return true;
+  const tri = (w: string[]) => w.slice(0, -2).map((_, i) => `${w[i]} ${w[i + 1]} ${w[i + 2]}`);
+  const ut = tri(uw);
+  if (ut.length < 3) return false;
+  const at = new Set(tri(aw));
+  return ut.filter((t) => at.has(t)).length / ut.length >= 0.9;
 }
 
 /**

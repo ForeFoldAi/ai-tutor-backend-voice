@@ -75,6 +75,21 @@ describe("meaningful transcript", () => {
     assert.equal(isLikelyEcho("Look at the map on page 4", last), true);
     assert.equal(isLikelyEcho("What is India's political map?", last), false);
   });
+  it("keeps on-topic follow-ups that reuse the answer's words", () => {
+    const last =
+      "A quadrilateral is a closed shape with four sides, four angles and four vertices. The sum of the angles of a quadrilateral is 360 degrees. In a parallelogram, opposite sides are parallel and equal, and opposite angles are equal. The diagonals of a parallelogram bisect each other. A rectangle is a parallelogram with all angles 90 degrees. Can you tell me what the sum of the angles of a quadrilateral is?";
+    for (const q of [
+      "What are the properties of a parallelogram?",
+      "Do the diagonals of a parallelogram bisect each other?",
+      "What is the sum of the angles of a quadrilateral?",
+      "The sum of the angles is 360 degrees",
+      "Explain the diagonals of a rectangle",
+      "Are the opposite sides of a rectangle equal?",
+    ]) {
+      assert.equal(isLikelyEcho(q, last), false, q);
+    }
+    assert.equal(isLikelyEcho("The diagonals of a parallelogram bisect each other", last), true);
+  });
   it("drops short transcripts whisper was unsure of", () => {
     assert.equal(isLowConfidenceShort("Thank you.", -0.9, -0.75), true);
     assert.equal(isLowConfidenceShort("Thank you.", -0.2, -0.75), false);
@@ -86,5 +101,17 @@ describe("meaningful transcript", () => {
     assert.equal(stripLeadIn("Um, uh, what is a map?"), "What is a map?");
     assert.equal(stripLeadIn("So the Mughals were strong"), "So the Mughals were strong");
     assert.equal(stripLeadIn("Um"), "Um");
+  });
+});
+
+import { freshPanel } from "./voice.service";
+describe("voice panels", () => {
+  it("does not resend the same panel on consecutive turns", () => {
+    const live: { lastPanelKey?: string } = {};
+    const quad = (shape: string) => ({ visualization: { visualizationType: "quadrilateral-morph", initialShape: shape } });
+    assert.equal(freshPanel(live, "math", quad("")), true);
+    assert.equal(freshPanel(live, "math", quad("")), false);
+    assert.equal(freshPanel(live, "math", quad("Kite")), true);
+    assert.equal(freshPanel(live, "math", quad("")), true);
   });
 });

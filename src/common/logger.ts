@@ -21,6 +21,8 @@ export type VoiceLog = {
   fillerPhrase?: string;
   fillerMs?: number;
   fillerReason?: string;
+  /** Why a heard utterance was not answered (e.g. "echo"). */
+  dropReason?: string;
   fillerCached?: number;
   fillerIntent?: string;
   /** A/B arm: false means this student never hears fillers. */
