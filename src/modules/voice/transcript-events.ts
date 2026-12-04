@@ -5,6 +5,8 @@ export type TranscriptEmit = {
   turnId: number;
   pending?: boolean;
   action?: string;
+  /** Laid-out version of a spoken answer (Formula / Given / Working); the plain spoken text must not replace it. */
+  formatted?: boolean;
 };
 
 export function userTranscriptPending(turnId: number, text: string): TranscriptEmit {
@@ -21,6 +23,10 @@ export function assistantTranscript(
   action?: string,
 ): TranscriptEmit {
   return { role: "assistant", text, turnId, ...(action ? { action } : {}) };
+}
+
+export function formattedAssistantTranscript(turnId: number, text: string): TranscriptEmit {
+  return { role: "assistant", text, turnId, formatted: true };
 }
 
 export function turnCancelledPayload(turnId: number): { type: "turn_cancelled"; turnId: number } {

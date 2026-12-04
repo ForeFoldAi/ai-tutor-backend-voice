@@ -43,6 +43,7 @@ import { AnswerGrade, ChatTurn, SessionScope } from "../tutor/interfaces";
 import { turnStillActive } from "../tutor/turn-commit";
 import {
   assistantTranscript,
+  formattedAssistantTranscript,
   turnCancelledPayload,
   userTranscriptCommitted,
   userTranscriptPending,
@@ -153,6 +154,8 @@ type SpeechStream = {
   transcriptAction?: string;
   /** Once the full reply is published, stop overwriting with speakable prefixes. */
   transcriptFinal?: boolean;
+  /** Laid-out transcript for a maths answer; replaces the spoken prose on screen. */
+  displayText?: string;
 };
 
 const TTFA_SAMPLES = 8;
@@ -958,7 +961,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         speech.transcriptFinal = true;
         // Publish the full reply as soon as we have it so a late TTS failure
         // cannot leave the UI stuck on a partial spoken prefix.
-        live?.emit("transcript", assistantTranscript(turnId, reply, action));
+        live?.emit(
+          "transcript",
+          speech.displayText
+            ? formattedAssistantTranscript(turnId, speech.displayText)
+            : assistantTranscript(turnId, reply, action),
+        );
         if (tail) this.streamSay(live, session, speech, tail);
         await this.finishSpeech(live, session, speech);
       } else {
@@ -1490,6 +1498,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     cleanAnswer: string,
   ): void {
     if (!this.panelTurnOk(live, speech, signal) || !lesson) return;
+    // Spoken maths answers come with a laid-out transcript (Formula / Given / Working / Answer).
+    const laidOut = typeof lesson.displayAnswer === "string" ? lesson.displayAnswer.trim() : "";
+    if (laidOut && speech.turnId > 0) {
+      speech.displayText = laidOut;
+      live!.emit("transcript", formattedAssistantTranscript(speech.turnId, laidOut));
+    }
     if (!freshPanel(live!, "math", lesson)) return;
     live!.emit("math_lesson", {
       lesson,
@@ -1796,6 +1810,8 @@ export function freshPanel(live: { lastPanelKey?: string }, kind: string, panel:
     viz.initialShape ?? "",
     viz.showDiagonals ?? false,
     (viz.sliders as Array<Record<string, unknown>> | undefined)?.map((s) => s.default) ?? [],
+    // A new worked board (formula + steps for this problem) is new content even on the same panel.
+    panel.workedSolution ?? null,
   ]);
   if (live.lastPanelKey === key) return false;
   live.lastPanelKey = key;
