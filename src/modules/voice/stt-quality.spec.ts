@@ -113,5 +113,7 @@ describe("voice panels", () => {
     assert.equal(freshPanel(live, "math", quad("")), false);
     assert.equal(freshPanel(live, "math", quad("Kite")), true);
     assert.equal(freshPanel(live, "math", quad("")), true);
+    const withBoard = { ...quad(""), workedSolution: { formula: "P = 4 × s" } };
+    assert.equal(freshPanel(live, "math", withBoard), true);
   });
 });
