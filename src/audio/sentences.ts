@@ -1,4 +1,5 @@
 import { chemistrySpeech } from "./chemistry-speech";
+import { fixArithmeticClaims } from "./arithmetic-check";
 
 /**
  * Incremental sentence splitter for streaming TTS.
@@ -109,7 +110,8 @@ export class SentenceStream {
       const chunk = this.buf.slice(0, cut).trim();
       this.buf = this.buf.slice(cut);
       if (!chunk) continue;
-      out.push(chunk);
+      // Spoken as soon as it is cut, so fix any wrong sum now (the chat fixes it at the end).
+      out.push(fixArithmeticClaims(chunk));
       this.emitted += 1;
     }
     return out;
@@ -120,7 +122,7 @@ export class SentenceStream {
     const rest = this.buf.trim();
     this.buf = "";
     if (rest) this.emitted += 1;
-    return rest;
+    return fixArithmeticClaims(rest);
   }
 
   get chunkCount(): number {
