@@ -269,10 +269,12 @@ describe("quiz state", () => {
     ]);
     assert.equal(r.next, -1);
   });
-  it("a wrong answer stays open once, then is revealed", () => {
+  it("a wrong answer stays open twice (hint, first step), then is revealed", () => {
     let r = applyQuizGrades(quiz(), [{ index: 1, grade: "INCORRECT" }]);
     assert.equal(r.quiz[1].done, false);
     assert.equal(r.outcomes[0].revealed, false);
+    r = applyQuizGrades(r.quiz, [{ index: 1, grade: "INCORRECT" }]);
+    assert.equal(r.quiz[1].done, false);
     r = applyQuizGrades(r.quiz, [{ index: 1, grade: "INCORRECT" }]);
     assert.equal(r.quiz[1].done, true);
     assert.equal(r.outcomes[0].revealed, true);

@@ -76,9 +76,11 @@ describe("partial credit and scoring", () => {
     assert.equal(spokenScore(2.5), "2 and a half");
     assert.equal(spokenScore(0.5), "a half");
   });
-  it("uncertain costs no attempt; second miss reveals", () => {
+  it("uncertain costs no attempt; third miss reveals (hint ladder)", () => {
     let q = applyQuizGrades(quiz(1), [{ index: 0, grade: "UNCERTAIN" }]).quiz;
     assert.equal(q[0].attempts, 0);
+    q = applyQuizGrades(q, [{ index: 0, grade: "INCORRECT" }]).quiz;
+    assert.equal(q[0].done, false);
     q = applyQuizGrades(q, [{ index: 0, grade: "INCORRECT" }]).quiz;
     assert.equal(q[0].done, false);
     q = applyQuizGrades(q, [{ index: 0, grade: "INCORRECT" }]).quiz;

@@ -32,6 +32,10 @@ export type VoiceSession = {
   figures: RagRelatedImage[];
   /** Student asked for shorter answers; holds for the rest of the session. */
   prefersShort?: boolean;
+  /** Unsure transcript read back to the student ("Did you say 15?"), waiting for yes / no. */
+  pendingConfirm?: { text: string; kind: "answer" | "question" };
+  /** Speaking-rate change in percent the student asked for ("slower" → -15). */
+  speechRateOffset?: number;
 };
 
 const key = (id: string) => `voice:rtc:${id}`;

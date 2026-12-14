@@ -14,14 +14,18 @@ export class TtsProvider implements ITTSProvider {
 
   constructor(private readonly edge: EdgeTtsProvider) {}
 
-  async synthesize(text: string, accessToken = ""): Promise<{ pcm: Float32Array; sampleRate: number }> {
+  async synthesize(
+    text: string,
+    accessToken = "",
+    rateOffset = 0,
+  ): Promise<{ pcm: Float32Array; sampleRate: number }> {
     try {
-      return await this.edge.synthesize(text, accessToken);
+      return await this.edge.synthesize(text, accessToken, rateOffset);
     } catch (err) {
       if (/http 40[13]/.test(String(err))) throw err;
       this.log.warn(`edge tts failed, retrying once: ${err}`);
       await new Promise((r) => setTimeout(r, 300));
-      return this.edge.synthesize(text, accessToken);
+      return this.edge.synthesize(text, accessToken, rateOffset);
     }
   }
 }

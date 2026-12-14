@@ -12,9 +12,14 @@ const HEDGED_ANSWER = /^(is\s+it|it'?s|maybe|i\s+think|i\s+guess|probably)\b/i;
 const NUMBER_WORD =
   /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|half)\b/i;
 
+/** "14. We get 14 when…", "the answer is 15", "I got fifteen", "it equals 9" — a stated result. */
+const STATED_RESULT =
+  /^\W*-?\d|\b(?:answer|total|sum|result)\s+(?:is|=|will\s+be|would\s+be)\s+\S|\b(?:get|got|equals?|makes|comes\s+to)\s+(?:-?\d|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\b/i;
+
 export function looksLikeAnswer(utterance: string): boolean {
   const q = utterance.trim();
   if (HEDGED_ANSWER.test(q)) return true;
+  if (STATED_RESULT.test(q) && !/\?\s*$/.test(q)) return true;
   if (/^(what|why|how|who|where|when|explain|define|tell|can)\b/i.test(q)) return false;
   return q.split(/\s+/).length <= 4 && (/\d/.test(q) || NUMBER_WORD.test(q));
 }
@@ -95,6 +100,9 @@ export function afterEvaluate(grade: AnswerGrade): TutorAction {
 export type QuizGrade = { index: number; grade: AnswerGrade };
 export type QuizOutcome = QuizGrade & { revealed: boolean };
 
+/** Wrong tries before the answer is shown (nudge → worked first step → full solution). */
+export const MAX_QUIZ_ATTEMPTS = Number(process.env.QUIZ_MAX_ATTEMPTS ?? "3") || 3;
+
 export function openQuizIndexes(quiz: QuizItem[]): number[] {
   return quiz.flatMap((q, i) => (q.done ? [] : [i]));
 }
@@ -142,7 +150,9 @@ export function applyQuizGrades(
       item.done = true;
     } else {
       item.attempts += 1;
-      if (item.attempts >= 2) item.done = item.revealed = true;
+      // Hint ladder (Phase 4 #19): 1st miss → name the slip / hint, 2nd → work the first
+      // step together, 3rd → full working and the answer.
+      if (item.attempts >= MAX_QUIZ_ATTEMPTS) item.done = item.revealed = true;
     }
     outcomes.push({ index, grade, revealed: !!item.revealed });
   }

@@ -38,6 +38,10 @@ export type RagAskOptions = {
   imageIds?: string[];
   /** Student asked for shorter answers earlier in the session. */
   prefersShort?: boolean;
+  /** Adaptive level for the next check question (Phase 4 #20). */
+  difficulty?: number;
+  correctStreak?: number;
+  wrongStreak?: number;
 };
 
 export type AssistantAskOptions = {
@@ -170,6 +174,11 @@ export class RagClient {
     if (opts.imageIds?.length) body.image_ids = opts.imageIds;
     // "Keep it short" holds for the session; FastAPI only honours it when it is sent.
     if (opts.prefersShort) body.prefers_short = true;
+    if (opts.difficulty) {
+      body.difficulty = opts.difficulty;
+      body.correct_streak = opts.correctStreak ?? 0;
+      body.wrong_streak = opts.wrongStreak ?? 0;
+    }
 
     let answer = "";
     const retrievedIds: string[] = [];
