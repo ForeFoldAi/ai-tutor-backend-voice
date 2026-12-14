@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   isLikelyEcho,
   isLowConfidenceShort,
+  isNumericAnswer,
+  isShortQuestionEcho,
   isMeaningfulTranscript,
   pcmSpeechRms,
   postprocessTranscript,
@@ -115,5 +117,35 @@ describe("voice panels", () => {
     assert.equal(freshPanel(live, "math", quad("")), true);
     const withBoard = { ...quad(""), workedSolution: { formula: "P = 4 × s" } };
     assert.equal(freshPanel(live, "math", withBoard), true);
+  });
+});
+
+describe("bare numeric answers", () => {
+  it("keeps a single number the student says", () => {
+    for (const t of ["6", "6.", "Six.", "15", "Fifteen", "ten", "minus 3", "2.5", "3/4", "twenty one"]) {
+      assert.equal(isMeaningfulTranscript(t), true, t);
+      assert.equal(isNumericAnswer(t), true, t);
+    }
+    assert.equal(isNumericAnswer("Thank you."), false);
+  });
+  it("does not drop an unsure number when the tutor is waiting for an answer", () => {
+    assert.equal(isLowConfidenceShort("Six.", -1.0, -0.75, { awaitingAnswer: true }), false);
+    assert.equal(isLowConfidenceShort("Six.", -1.0, -0.75), true);
+    assert.equal(isLowConfidenceShort("Thank you.", -1.0, -0.75, { awaitingAnswer: true }), true);
+    assert.equal(isLowConfidenceShort("Six.", -1.6, -0.75, { awaitingAnswer: true }), true);
+  });
+});
+
+describe("short echo of the tutor's question", () => {
+  const tutor = "Nice, you're ready. Let's try adding 4 plus 5 plus 6. What do you get?";
+  it("drops a clipped copy of the question", () => {
+    assert.equal(isShortQuestionEcho("What do you?", tutor), true);
+    assert.equal(isShortQuestionEcho("What do you get?", tutor), true);
+  });
+  it("keeps real replies", () => {
+    assert.equal(isShortQuestionEcho("What do you mean?", tutor), false);
+    assert.equal(isShortQuestionEcho("Is it 15?", tutor), false);
+    assert.equal(isShortQuestionEcho("I don't know", tutor), false);
+    assert.equal(isShortQuestionEcho("What do you get?", "Photosynthesis makes food."), false);
   });
 });

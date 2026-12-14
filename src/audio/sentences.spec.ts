@@ -109,7 +109,7 @@ describe("speakable", () => {
     assert.equal(speakable("Volume is $r^3$."), "Volume is r cubed.");
     assert.ok(!NOT_SPEECH.test(speakable("\\frac{a}{b} is a fraction")));
     // Live voice reply for "square of 549" — Edge said "a b superscript 2" and "550 to 1".
-    assert.equal(speakable("Use (a – b)² = a² – 2ab + b²."), "Use (a minus b) squared equals a squared minus 2ab plus b squared.");
+    assert.equal(speakable("Use (a – b)² = a² – 2ab + b²."), "Use (a minus b) whole squared equals a squared minus 2ab plus b squared.");
     assert.equal(speakable("Think of 549 as (550 – 1)."), "Think of 549 as (550 minus 1).");
     assert.equal(speakable("302,500 - 1,100 + 1 = 301,401"), "302,500 minus 1,100 plus 1 equals 301,401");
     assert.equal(speakable("2 × 550 × 1 = 1,100"), "2 times 550 times 1 equals 1,100");

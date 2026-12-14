@@ -32,9 +32,11 @@ import {
   asksForShortAnswers,
   classifyReplyIntent,
   isBareAcknowledgement,
+  isTeachRequest,
   dialogueActForUtterance,
   pendingQuestion,
 } from "../tutor/reply-intent";
+import { arithmeticAnswer, arithmeticQuestionText } from "../tutor/arithmetic-question";
 import type { DialogueAct } from "../tutor/reply-intent";
 import { followupIntent, isRecallQuestion, quizCount, topicFromQuestion } from "../tutor/query-rewriter";
 import { NestFollowupIntent } from "../tutor/interfaces";
@@ -51,12 +53,15 @@ import {
 import {
   isLikelyEcho,
   isLowConfidenceShort,
+  isShortQuestionEcho,
   isMeaningfulTranscript,
   pcmSpeechRms,
   postprocessTranscript,
   stripLeadIn,
   trimTrailingHang,
 } from "./stt-quality";
+import { confirmReply, confirmationLine, needsConfirmation } from "./stt-confirm";
+import { callCommand } from "./call-commands";
 import { WhisperSttProvider } from "./providers/whisper.stt";
 import { TtsProvider } from "./providers/tts.provider";
 import { FillerIntent, PreparedFiller, ThinkingFillerService } from "./thinking-filler.service";
@@ -154,6 +159,12 @@ type SpeechStream = {
   transcriptAction?: string;
   /** Once the full reply is published, stop overwriting with speakable prefixes. */
   transcriptFinal?: boolean;
+  /**
+   * The student is replying to an open check question: keep the lab that question came with.
+   * Their "14", "what do you get?" or "how is that possible?" re-picked a lab from its words
+   * every turn (Number Line → Statistics Lab → Real Numbers → Integers) mid-exercise.
+   */
+  holdPanel?: boolean;
   /** Laid-out transcript for a maths answer; replaces the spoken prose on screen. */
   displayText?: string;
 };
@@ -579,9 +590,11 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const lastAssistant = [...(session.recentMessages || [])]
       .reverse()
       .find((t) => t.role === "assistant")?.content || "";
-    const unsure = isLowConfidenceShort(text, confidence, config.sttMinShortConfidence);
+    const unsure = isLowConfidenceShort(text, confidence, config.sttMinShortConfidence, {
+      awaitingAnswer: session.tutor.awaitingAnswer || /\?\s*$/.test(lastAssistant.trim()),
+    });
     if (unsure) voiceLog("utterance_dropped", { sessionId, sttConfidence: confidence });
-    const echo = !!text && isLikelyEcho(text, lastAssistant);
+    const echo = !!text && (isLikelyEcho(text, lastAssistant) || isShortQuestionEcho(text, lastAssistant));
     if (!text || unsure || !isMeaningfulTranscript(text) || echo) {
       if (echo) voiceLog("utterance_dropped", { sessionId, dropReason: "echo" });
       session.state = "LISTENING";
@@ -590,6 +603,54 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       // Real speech was heard but not used: say so, or the student repeats blindly.
       if (text && (unsure || echo)) live?.emit("utterance_ignored", { reason: echo ? "echo" : "unclear" });
       return;
+    }
+    // Phase 3 #17: "slower", "repeat that" steer the call — no LLM, no misreading as a question.
+    const command = agentModeOff(session) ? callCommand(text, session.speechRateOffset ?? 0) : null;
+    if (command) {
+      live?.emit("transcript", userTranscriptCommitted(0, text));
+      if (command.kind === "rate") {
+        session.speechRateOffset = command.offset;
+        await this.memory.save(session);
+        await this.speak(sessionId, command.line);
+        return;
+      }
+      if (lastAssistant.trim()) {
+        await this.speak(sessionId, lastAssistant);
+        return;
+      }
+    }
+    // Phase 3 #14: a reply to "Did you say 15?" settles the earlier, unsure transcript.
+    const pending = session.pendingConfirm;
+    if (pending) {
+      session.pendingConfirm = undefined;
+      await this.memory.save(session);
+      const reply = confirmReply(text);
+      if (reply === "yes") {
+        await this.runTurn(sessionId, pending.text, t0);
+        return;
+      }
+      if (reply === "no") {
+        // "No, I said fifty" carries the right answer; a bare "no" needs a repeat.
+        const rest = text.replace(/^\W*(?:no|nope|nah|not that|wrong|that's wrong)\W*(?:i said|i meant)?\W*/i, "").trim();
+        if (rest && isMeaningfulTranscript(rest)) {
+          await this.runTurn(sessionId, rest, t0);
+        } else {
+          await this.speak(sessionId, pending.kind === "answer" ? "Okay, tell me your answer again." : "Okay, please ask me again.");
+        }
+        return;
+      }
+    } else {
+      const confirmKind = agentModeOff(session)
+        ? needsConfirmation(text, confidence, { awaitingAnswer: session.tutor.awaitingAnswer })
+        : null;
+      if (confirmKind) {
+        voiceLog("stt_confirm", { sessionId, sttConfidence: confidence, dropReason: `confirm_${confirmKind}` });
+        session.pendingConfirm = { text, kind: confirmKind };
+        await this.memory.save(session);
+        live?.emit("transcript", userTranscriptCommitted(0, text));
+        await this.speak(sessionId, confirmationLine(text, confirmKind));
+        return;
+      }
     }
     await this.runTurn(sessionId, text, t0);
   }
@@ -695,6 +756,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       signal,
       turnId,
       spokenText: "",
+      holdPanel: session.tutor.awaitingAnswer && !isTeachRequest(utterance),
     };
     let reply = "";
     /** Spoken after the streamed answer; never re-speaks what already went out. */
@@ -901,12 +963,18 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       } else if (
         !session.tutor.awaitingAnswer &&
         replyIntent !== "CLOSING" &&
-        !["OUT_OF_SCOPE", "RECALL", "CONTINUE_LESSON"].includes(action)
+        // CONTINUE_LESSON included: quiz feedback often moves on with "Now try 7 plus 8 plus 9?",
+        // and that one must be graded too (only ever tracked with an answer key).
+        !["OUT_OF_SCOPE", "RECALL"].includes(action)
       ) {
         // The LLM often asks its own check-in ("what would 2^4 be? Just guess!") —
         // track it so the next reply is graded instead of treated as a new question.
         // Only with an answer key: without one, an unrelated next statement got graded "wrong".
-        const question = checkExpected.trim() ? pendingQuestion(reply) : "";
+        // FastAPI's SymPy key only reads the question sentence; "Let's try adding 4 plus 5
+        // plus 6. What do you get?" has the sum one sentence earlier, so work it out here.
+        if (!checkExpected.trim()) checkExpected = arithmeticAnswer(reply);
+        const asked = checkExpected.trim() ? pendingQuestion(reply) : "";
+        const question = asked ? arithmeticQuestionText(reply, asked) : "";
         if (question) {
           setQuiz(session, [{ question, expected: checkExpected, attempts: 0, done: false }]);
           session.tutor.turnsSinceCheck = 0;
@@ -1381,6 +1449,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       affectTrajectory: session.affectTrajectory,
       imageIds,
       prefersShort: session.prefersShort,
+      difficulty: session.tutor.difficulty,
+      correctStreak: session.tutor.consecutiveCorrect,
+      wrongStreak: session.tutor.consecutiveIncorrect,
     };
 
     if (!this.streaming(live)) {
@@ -1486,6 +1557,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (!live) return false;
     // The opening greeting is not a question: "Ready to dive into Quadrilaterals?" got a full panel.
     if (!live.turnUtterance) return false;
+    if (speech.holdPanel) return false;
     if (speech.dispatched === 0 && !turnStillActive(signal, speech.turnId, live.turnId)) return false;
     return true;
   }
@@ -1631,7 +1703,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   ): Promise<PreparedSpeech | null> {
     const say = speakable(chunk);
     if (!say) return Promise.resolve(null);
-    return this.tts.synthesize(say, session.accessToken).then(
+    return this.tts.synthesize(say, session.accessToken, session.speechRateOffset ?? 0).then(
       ({ pcm, sampleRate }) => ({ say, pcm, sampleRate }),
       (err) => {
         if (/http 401|http 403/.test(String(err))) {
@@ -1917,4 +1989,9 @@ function splitSentences(text: string): string[] {
   const s = new SentenceStream(CHUNK_MIN_CHARS, CHUNK_MIN_CHARS);
   const out = [...s.push(text), s.flush()].filter(Boolean);
   return out.length ? out : [text];
+}
+
+
+function agentModeOff(session: { agentMode?: unknown }): boolean {
+  return !session.agentMode;
 }

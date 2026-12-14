@@ -24,6 +24,7 @@ export class EdgeTtsProvider implements ITTSProvider {
   async synthesize(
     text: string,
     token = "",
+    rateOffset = 0,
   ): Promise<{ pcm: Float32Array; sampleRate: number }> {
     const spoken = toSpeakable(text);
     if (!spoken) return { pcm: new Float32Array(0), sampleRate: 16000 };
@@ -40,7 +41,11 @@ export class EdgeTtsProvider implements ITTSProvider {
     const res = await fetch(`${config.tutorApiUrl}/auth/voice-tts-pcm`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ text: spoken, voice: config.edgeTtsVoice }),
+      body: JSON.stringify({
+        text: spoken,
+        voice: config.edgeTtsVoice,
+        ...(rateOffset ? { rate_offset: rateOffset } : {}),
+      }),
       signal: AbortSignal.timeout(config.edgeTtsTimeoutMs),
     });
     if (!res.ok) {

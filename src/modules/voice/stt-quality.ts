@@ -59,8 +59,26 @@ const HALLUCINATION_RE = [
 ];
 
 const SHORT_OK = new Set(["ok", "okay", "yes", "no", "hi", "hey", "bye", "stop", "wait", "why", "how"]);
-/** Quiz answers are often a single short number. */
-const NUMBER_WORDS = new Set(["one", "two", "six", "ten", "zero", "four", "five", "nine", "half"]);
+/** Quiz answers are often a single short number. Keep in sync with _NUMBER_WORDS in voice_stt_postprocess.py. */
+const NUMBER_WORDS = new Set(
+  (
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen " +
+    "sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety " +
+    "hundred thousand million half"
+  ).split(" "),
+);
+const NUMERIC_TOKEN = /^[-−]?\d+(?:[.,/]\d+)?%?$/;
+const NUMBER_FILLER = new Set(["minus", "negative", "and", "point", "a"]);
+
+/** A bare spoken number: "6", "Fifteen.", "minus 3", "twenty one", "2.5", "3/4". */
+export function isNumericAnswer(text: string): boolean {
+  const words = (text || "")
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^\w−-]+|[^\w%]+$/g, "").toLowerCase())
+    .filter((w) => w && !NUMBER_FILLER.has(w));
+  if (!words.length || words.length > 4) return false;
+  return words.every((w) => NUMERIC_TOKEN.test(w) || NUMBER_WORDS.has(w));
+}
 
 /** Whisper often hallucinates bracketed stage directions on silence/noise. */
 const BRACKET_ONLY_RE = /^[\[(]([^[\]()]{1,64})[\])]\.?$/i;
@@ -81,6 +99,7 @@ function isBracketNoise(text: string): boolean {
 
 export function isMeaningfulTranscript(text: string): boolean {
   const raw = (text || "").trim();
+  if (isNumericAnswer(raw)) return true;
   if (raw.length < 2 && !/^\d$/.test(raw)) return false;
   if (isBracketNoise(raw)) return false;
   const key = junkKey(raw);
@@ -153,8 +172,16 @@ export function postprocessTranscript(text: string, subjectName = ""): string {
  * produces fluent stock lines ("Thank you.", "I'm not sure.", "It's a very good
  * time.") with a low avg_logprob; a real short reply decodes confidently.
  */
-export function isLowConfidenceShort(text: string, confidence: number | undefined, minConfidence: number): boolean {
+export function isLowConfidenceShort(
+  text: string,
+  confidence: number | undefined,
+  minConfidence: number,
+  opts: { awaitingAnswer?: boolean } = {},
+): boolean {
   if (confidence === undefined) return false;
+  // "Six" said alone has no context, so Whisper is never very sure of it — yet it is exactly
+  // what a student says to "What do you get?". Noise hallucinates stock phrases, not numbers.
+  if (opts.awaitingAnswer && isNumericAnswer(text) && confidence >= minConfidence - 0.6) return false;
   const words = (text || "").trim().split(/\s+/).filter(Boolean).length;
   return words <= 3 && confidence < minConfidence;
 }
@@ -194,6 +221,22 @@ export function isLikelyEcho(user: string, assistant: string): boolean {
   if (ut.length < 3) return false;
   const at = new Set(tri(aw));
   return ut.filter((t) => at.has(t)).length / ut.length >= 0.9;
+}
+
+/**
+ * Short leak of the tutor's own closing question: "What do you?" heard right after the
+ * tutor said "What do you get?". isLikelyEcho needs 4+ words, so this one became a turn
+ * and got a confused "I think you meant…" reply. Only a contiguous run of that question,
+ * most of it, with no number in it — "What do you mean?" or "Is it 15?" are real replies.
+ */
+export function isShortQuestionEcho(user: string, assistant: string): boolean {
+  if (/\d/.test(user)) return false;
+  const uw = echoWords(user);
+  if (uw.length < 3 || uw.length > 6) return false;
+  const asked = (assistant || "").match(/[^.!?]*\?/g)?.pop() || "";
+  const qw = echoWords(asked);
+  if (!qw.length || uw.length / qw.length < 0.6) return false;
+  return ` ${qw.join(" ")} `.includes(` ${uw.join(" ")} `);
 }
 
 /**

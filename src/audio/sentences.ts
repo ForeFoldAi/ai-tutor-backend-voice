@@ -45,6 +45,18 @@ export function speakable(text: string): string {
         `${d} per ${/^h/i.test(t) ? "hour" : "second"}`)
       .replace(/(\)|(?<![/\w.])(?:\d+(?:\.\d+)?|[a-zA-Z]))[ \t]*\/[ \t]*(?=\d|\b[a-zA-Z]\b|\()/g, "$1 by ")
       .replace(/\\[a-zA-Z]+\s?/g, " ")
+      // Phase 3 #16 — read maths the way an Indian classroom says it.
+      // "(a + b)²" is "a plus b, whole squared", not "b squared".
+      .replace(/\(([^()]{1,40})\)[ \t]*(?:\^\{?2\}?(?![0-9])|²)/g, "($1) whole squared")
+      .replace(/\(([^()]{1,40})\)[ \t]*(?:\^\{?3\}?(?![0-9])|³)/g, "($1) whole cubed")
+      // "1,50,000" is "1 lakh 50 thousand" (Edge reads it as "one hundred fifty thousand").
+      .replace(/\b(\d{1,2}),(\d{2}),(\d{2}),(\d{3})\b/g, (_m, cr: string, l: string, t: string, r: string) =>
+        indianWords(Number(cr), Number(l), Number(t), Number(r)))
+      .replace(/\b(\d{1,2}),(\d{2}),(\d{3})\b/g, (_m, l: string, t: string, r: string) =>
+        indianWords(0, Number(l), Number(t), Number(r)))
+      // A negative number on its own: "-3 + 5" → "minus 3 plus 5".
+      .replace(/(^|[\s(=,:])[-−](?=\d)/g, "$1minus ")
+      .replace(/(\d)[ \t]*%/g, "$1 percent")
       .replace(/\^2\b/g, " squared")
       .replace(/\^3\b/g, " cubed")
       .replace(/\^(-?\d+)/g, " to the power $1")
@@ -158,4 +170,15 @@ export class SentenceStream {
     }
     return -1;
   }
+}
+
+
+/** 1,50,000 → "1 lakh 50 thousand"; 2,05,00,000 → "2 crore 5 lakh". */
+function indianWords(crore: number, lakh: number, thousand: number, rest: number): string {
+  const parts: string[] = [];
+  if (crore) parts.push(`${crore} crore`);
+  if (lakh) parts.push(`${lakh} lakh`);
+  if (thousand) parts.push(`${thousand} thousand`);
+  if (rest) parts.push(String(rest));
+  return parts.join(" ") || "0";
 }

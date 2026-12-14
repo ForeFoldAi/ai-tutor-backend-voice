@@ -30,5 +30,6 @@ export interface ITTSProvider {
   synthesize(
     text: string,
     accessToken?: string,
+    rateOffset?: number,
   ): Promise<{ pcm: Float32Array; sampleRate: number }>;
 }

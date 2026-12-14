@@ -1,3 +1,5 @@
+import { gradeExact } from "./exact-answer";
+import { diagnoseMistake } from "./mistake-diagnosis";
 import { Injectable } from "@nestjs/common";
 import { AnswerGrade, QuizItem } from "./interfaces";
 import { LlmClient } from "../llm/llm.client";
@@ -83,11 +85,31 @@ export function numbersIn(text: string): number[] {
  * Exact grade when the expected answer is a single number and the student said one.
  * null → not a numeric question; let the LLM judge.
  */
-export function gradeNumeric(expected: string, student: string): AnswerGrade | null {
+export function gradeNumeric(expected: string, student: string, question = ""): AnswerGrade | null {
+  // Fractions, decimals, "x = 4", algebra: compared exactly, never left to the LLM.
+  if (!/^\s*\d+\s*$/.test(expected.replace(/\*\*/g, ""))) {
+    const exact = gradeExact(expected, student);
+    if (exact) return exact;
+  }
   const e = numbersIn(expected);
-  const s = numbersIn(student);
-  if (e.length !== 1 || !s.length) return null;
-  return Math.abs(e[0] - s[s.length - 1]) < 1e-6 ? "CORRECT" : "INCORRECT";
+  const said = numbersIn(student);
+  if (e.length !== 1 || !said.length) return null;
+  // "14. We get 14 when we add 4 + 5 + 6" — the 4, 5, 6 are the question read back, not the answer.
+  const operands = numbersIn(question);
+  const left = [...said];
+  for (const n of operands) {
+    const i = left.indexOf(n);
+    if (i >= 0 && left.length > 1) left.splice(i, 1);
+  }
+  const claims = left.length ? left : said;
+  // "15, not 14" states the answer first; "hmm, no wait, 15" states it last.
+  // Only a number said on its own up front ("15, …", "14. We get…") is the claim; "2 to the 4
+  // is 16" or "4 plus 5 is 9, plus 6 is 15" lead with working.
+  const words = student.trim().split(/\s+/);
+  const lead = numbersIn(words[0] || "");
+  const leadsWithNumber = lead.length > 0 && (words.length === 1 || /[,.!;:]$/.test(words[0]));
+  const claim = leadsWithNumber ? claims[0] : claims[claims.length - 1];
+  return Math.abs(e[0] - claim) < 1e-6 ? "CORRECT" : "INCORRECT";
 }
 
 @Injectable()
@@ -95,7 +117,7 @@ export class AnswerEvaluatorService {
   constructor(private readonly llm: LlmClient) {}
 
   async grade(expected: string, student: string, question: string): Promise<AnswerGrade> {
-    const exact = gradeNumeric(expected, student);
+    const exact = gradeNumeric(expected, student, question);
     if (exact) return exact;
     const fallback = gradeByOverlap(expected, student);
     try {
@@ -185,8 +207,15 @@ export class AnswerEvaluatorService {
       }
       if (o.revealed) {
         return q.expected
-          ? `${label(o.index)} ("${q.question}"): wrong again. Say the correct answer (${q.expected}) in one line.`
+          ? `${label(o.index)} ("${q.question}"): wrong again. Show the working step by step in two or three short sentences, ending with the correct answer (${q.expected}).`
           : `${label(o.index)} ("${q.question}"): wrong again. Give the answer in one line ONLY if the tutor's last explanation states it; otherwise do not name any answer, just say you'll go over it together.`;
+      }
+      const slip = q.expected ? diagnoseMistake(q.question, q.expected, opts.student) : null;
+      if (q.attempts >= 2) {
+        return `${label(o.index)} ("${q.question}"): not right yet, second try${q.expected ? ` (answer: ${q.expected} — do NOT say it)` : ""}. Work the FIRST step together with real numbers, stop before the final answer, and ask them to finish it.${slip ? ` The likely slip: ${slip}` : ""}${fig}`;
+      }
+      if (slip) {
+        return `${label(o.index)} ("${q.question}"): not right yet, first try${q.expected ? ` (answer: ${q.expected} — do NOT say it)` : ""}. Say kindly what went wrong, in these words or close to them: "${slip}" Then invite another try.${fig}`;
       }
       return `${label(o.index)} ("${q.question}"): not right yet, first try${q.expected ? ` (answer: ${q.expected} — do NOT say it)` : ""}. Give ONE short hint taken from the tutor's last explanation and invite another try.${fig}`;
     });
