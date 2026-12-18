@@ -22,6 +22,13 @@ describe("recall detection", () => {
       "What question did I ask before?",
       "what was my last question",
       "WHAT WAS MY LAST QUESTION???",
+      // Screenshot regression: "first" was not a recall reference, so this went to chapter RAG.
+      "What is the first question I asked?",
+      "What was the first thing I asked you?",
+      "What did I ask at the beginning?",
+      "So, you do not have access to previous conversation.",
+      "Do you remember what I asked?",
+      "Don't you remember our conversation?",
     ]) {
       assert.equal(isRecallQuestion(q), true, `should be recall: ${q}`);
     }
@@ -43,8 +50,24 @@ describe("recall detection", () => {
       "Who was Akbar?",
       "Explain the Battle of Talikota.",
       "What is a chapter name?",
+      "Do you remember the formula for area?",
+      "What is the first law of motion?",
+      "Who was the first king of Vijayanagara?",
+      "Can you tell me the first step?",
+      "Can you discuss the first example?",
+      "What did we learn at the start?",
     ]) {
       assert.equal(isRecallQuestion(q), false, `should NOT be recall: ${q}`);
     }
+  });
+});
+
+import { recallFallback } from "./recall.service";
+
+describe("recall fallback (no LLM)", () => {
+  it("answers 'first question' from the session log, skipping greetings", () => {
+    const log = ["Hello", "What is 10 to the power 3?", "Why is it 1000?", "4 - 2"];
+    assert.equal(recallFallback("What is the first question I asked?", [], log), 'Your first question was: "What is 10 to the power 3?"');
+    assert.equal(recallFallback("What did I just ask?", [], log), 'You asked: "4 - 2"');
   });
 });

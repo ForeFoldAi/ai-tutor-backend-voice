@@ -9,6 +9,13 @@ export type VoiceLog = {
   classLevel?: string;
   subject?: string;
   sttMs?: number;
+  /** Which engine transcribed the clip: groq, faster-whisper (local fallback). */
+  sttProvider?: string;
+  /** Topic lesson mode: topic title, steps planned, score at the end. */
+  topic?: string;
+  steps?: number;
+  correct?: number;
+  asked?: number;
   ragMs?: number;
   llmMs?: number;
   ttsMs?: number;

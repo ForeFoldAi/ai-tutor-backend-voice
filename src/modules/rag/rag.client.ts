@@ -2,6 +2,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { config } from "../../config";
 import { SentenceStream } from "../../audio/sentences";
 import { ChatTurn, NestFollowupIntent, RagRelatedImage, RagVoiceMeta, SessionScope } from "../tutor/interfaces";
+import type { TopicLessonPayload } from "../tutor/topic-lesson";
 
 export type RagResult = {
   answer: string;
@@ -23,6 +24,8 @@ export type RagAskOptions = {
   query: string;
   scope: SessionScope;
   history: ChatTurn[];
+  /** Older-turn notes + the student's questions (FastAPI ConversationMemory dict). */
+  conversationMemory?: { conversation_summary: string; student_questions: string[]; turn_count: number };
   signal?: AbortSignal;
   tutorState?: string;
   explainedPoints?: string[];
@@ -42,6 +45,8 @@ export type RagAskOptions = {
   difficulty?: number;
   correctStreak?: number;
   wrongStreak?: number;
+  /** Active topic-lesson plan so a side question stays on this topic. */
+  lessonContext?: string;
 };
 
 export type AssistantAskOptions = {
@@ -162,6 +167,7 @@ export class RagClient {
       agent_mode: "ask",
       voice_mode: true,
     };
+    if (opts.conversationMemory) body.conversation_memory = opts.conversationMemory;
     if (opts.tutorState) body.tutor_state = opts.tutorState;
     if (opts.explainedPoints?.length) body.explained_points = opts.explainedPoints;
     if (opts.quizPending) body.quiz_pending = true;
@@ -179,6 +185,7 @@ export class RagClient {
       body.correct_streak = opts.correctStreak ?? 0;
       body.wrong_streak = opts.wrongStreak ?? 0;
     }
+    if (opts.lessonContext) body.lesson_context = opts.lessonContext;
 
     let answer = "";
     const retrievedIds: string[] = [];
@@ -340,6 +347,110 @@ export class RagClient {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
     }
+  }
+
+  /**
+   * Topic lesson plan (POST /auth/topic-lesson). ``resolveOnly`` answers in milliseconds with
+   * which topic was meant; the full plan can take ~15 s the first time (then it is cached).
+   */
+  async topicLesson(opts: {
+    token: string;
+    scope: SessionScope;
+    topicRef?: string;
+    topicIndex?: number;
+    currentIndex?: number;
+    resolveOnly?: boolean;
+    /** Lesson mode: find the topic an ordinary question is about, by its title and text. */
+    matchContent?: boolean;
+    signal?: AbortSignal;
+  }): Promise<TopicLessonPayload | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...this.scopeBody(opts.scope),
+          topic_ref: opts.topicRef || "",
+          topic_index: opts.topicIndex ?? null,
+          current_index: opts.currentIndex ?? null,
+          resolve_only: !!opts.resolveOnly,
+          match_content: !!opts.matchContent,
+        }),
+        signal: opts.signal ?? AbortSignal.timeout(opts.resolveOnly ? 8000 : 60000),
+      });
+      if (!res.ok) {
+        this.log.warn(`topic-lesson http ${res.status}`);
+        return null;
+      }
+      const body = (await res.json()) as TopicLessonPayload;
+      return body?.found ? body : null;
+    } catch (err) {
+      this.log.warn(`topic-lesson ${err}`);
+      return null;
+    }
+  }
+
+  /** Count a topic as covered after its whole lesson (POST /auth/topic-lesson/complete). */
+  async completeTopic(token: string, scope: SessionScope, topicIndex: number): Promise<void> {
+    try {
+      await fetch(`${config.tutorApiUrl}/auth/topic-lesson/complete`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...this.scopeBody(scope), topic_index: topicIndex }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (err) {
+      this.log.warn(`topic-lesson complete ${err}`);
+    }
+  }
+
+  /** Resolve a planned lesson-step lab or math visual (POST /auth/topic-lesson/interactive). */
+  async topicLessonInteractive(opts: {
+    token: string;
+    scope: SessionScope;
+    kind: string;
+    query: string;
+    experimentType?: string;
+    topicKey?: string;
+    signal?: AbortSignal;
+  }): Promise<{ mathLesson?: Record<string, unknown>; scienceExperiment?: Record<string, unknown> } | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson/interactive`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${opts.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...this.scopeBody(opts.scope),
+          kind: opts.kind,
+          query: opts.query,
+          experiment_type: opts.experimentType,
+          topic_key: opts.topicKey,
+        }),
+        signal: opts.signal ?? AbortSignal.timeout(20000),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        math_lesson?: Record<string, unknown> | null;
+        science_experiment?: Record<string, unknown> | null;
+      };
+      return {
+        mathLesson: data.math_lesson || undefined,
+        scienceExperiment: data.science_experiment || undefined,
+      };
+    } catch (err) {
+      this.log.warn(`topic-lesson interactive ${err}`);
+      return null;
+    }
+  }
+
+  private scopeBody(scope: SessionScope) {
+    return {
+      board: scope.board,
+      class_level: scope.classLevel,
+      subject_name: scope.subject,
+      chapter_ids: scope.chapterIds,
+      chapter: scope.chapter || scope.chapterNames[0] || "",
+      chapter_names: scope.chapterNames,
+    };
   }
 
   /**

@@ -27,3 +27,23 @@ describe("exact grading beyond whole numbers", () => {
     assert.equal(gradeExact("photosynthesis", "sunlight"), null);
   });
 });
+
+describe("power answers (screenshot: 10^4 ÷ 10^2)", () => {
+  const q = "What is 10 to the power 4 ÷ 10 to the power 2?";
+  it("accepts the value said as a power", () => {
+    assert.equal(gradeNumeric("100", "10 to the power 2", q), "CORRECT");
+    assert.equal(gradeNumeric("100", "It's 10^2.", q), "CORRECT");
+    assert.equal(gradeNumeric("100", "100", q), "CORRECT");
+  });
+  it("gives half credit for the right exponent by the right method", () => {
+    assert.equal(gradeNumeric("100", "4 - 2. 2", q), "PARTIALLY_CORRECT");
+    assert.equal(gradeNumeric("100", "4 minus 2", q), "PARTIALLY_CORRECT");
+  });
+  it("still marks wrong answers wrong", () => {
+    assert.equal(gradeNumeric("100", "6", q), "INCORRECT");
+    assert.equal(gradeNumeric("100", "10 to the power 6", q), "INCORRECT");
+    assert.equal(gradeNumeric("16", "2 to the 4 is 15"), "INCORRECT");
+    // Single power: saying just the exponent back is not partial credit.
+    assert.equal(gradeNumeric("8", "3", "What is 2 to the power 3?"), "INCORRECT");
+  });
+});

@@ -24,10 +24,25 @@ export async function forEachWithPrefetch<T, R>(
   visit: (prepared: R, item: T, index: number) => Promise<boolean>,
 ): Promise<void> {
   let pending: Promise<R> | null = null;
-  for (let i = 0; i < items.length; i++) {
-    const current = pending ?? start(items[i], i);
-    pending = i + 1 < items.length ? start(items[i + 1], i + 1) : null;
-    const prepared = await current;
-    if (!(await visit(prepared, items[i], i))) return;
+  try {
+    for (let i = 0; i < items.length; i++) {
+      const current = pending ?? start(items[i], i);
+      pending = i + 1 < items.length ? start(items[i + 1], i + 1) : null;
+      // Observe the prefetch promise immediately so a TimeoutError on N+1
+      // cannot become an unhandled rejection while we await/emit N.
+      if (pending) void pending.catch(() => undefined);
+      const prepared = await current;
+      if (!(await visit(prepared, items[i], i))) {
+        // Drop leftover prefetch without leaving an unhandled rejection.
+        if (pending) {
+          await pending.catch(() => undefined);
+          pending = null;
+        }
+        return;
+      }
+    }
+  } catch (err) {
+    if (pending) await pending.catch(() => undefined);
+    throw err;
   }
 }

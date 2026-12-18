@@ -1,4 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy } from "@nestjs/common";
+import type { LessonState } from "../tutor/topic-lesson";
+import type { ReplyMode } from "../tutor/reply-mode";
 import { createRedisClient } from "../../common/redis-client";
 import { config } from "../../config";
 import { ChatTurn, FastApiTutorState, RagRelatedImage, SessionScope, TutorSnapshot, VoiceState } from "../tutor/interfaces";
@@ -19,6 +21,12 @@ export type VoiceSession = {
   tutor: TutorSnapshot;
   recentMessages: ChatTurn[];
   summary: string;
+  /**
+   * Every student utterance this session, oldest first (the opening ones are never
+   * dropped). Lets the tutor answer "what was my first question?" after the turn
+   * itself has left recentMessages.
+   */
+  studentLog?: string[];
   currentTopic: string;
   startedAt: number;
   /** FastAPI voice tutor state machine */
@@ -36,10 +44,30 @@ export type VoiceSession = {
   pendingConfirm?: { text: string; kind: "answer" | "question" };
   /** Speaking-rate change in percent the student asked for ("slower" → -15). */
   speechRateOffset?: number;
+  /** Topic being taught step by step from its lesson plan (topic-lesson.ts). */
+  lesson?: LessonState & { paused?: boolean };
+  /**
+   * The student's Normal reply / Topic lesson toggle. "normal" never teaches a lesson;
+   * "lesson" teaches the topic any question is about. Unset = guess from the wording.
+   */
+  replyMode?: ReplyMode;
 };
 
 const key = (id: string) => `voice:rtc:${id}`;
-const WINDOW = 14;
+/** Hard cap only; ConversationSummaryService folds down to 12 well before this. */
+const WINDOW = 24;
+const LOG_HEAD = 5;
+const LOG_MAX = 60;
+
+/** Append a student utterance, keeping the first LOG_HEAD forever and the newest after that. */
+export function appendStudentLog(log: string[] | undefined, utterance: string): string[] {
+  const text = (utterance || "").trim();
+  const out = [...(log || [])];
+  if (!text) return out;
+  out.push(text.slice(0, 300));
+  if (out.length <= LOG_MAX) return out;
+  return [...out.slice(0, LOG_HEAD), ...out.slice(-(LOG_MAX - LOG_HEAD))];
+}
 const MAX_REDIS_FAILURES = 3;
 
 @Injectable()

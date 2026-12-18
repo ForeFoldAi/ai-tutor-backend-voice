@@ -49,6 +49,9 @@ export class EdgeTtsProvider implements ITTSProvider {
       signal: AbortSignal.timeout(config.edgeTtsTimeoutMs),
     });
     if (!res.ok) {
+      // Close the unread body: left open, the timeout can still fire on it later, outside
+      // any handler, and take the whole server down.
+      await res.body?.cancel().catch(() => undefined);
       throw new Error(`edge tts http ${res.status}`);
     }
     const sampleRate = Number(res.headers.get("X-Sample-Rate")) || 16000;

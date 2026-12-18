@@ -18,6 +18,8 @@ export type SttResult = {
   text: string;
   /** Mean Whisper avg_logprob (0 is certain, below -1 is a guess); undefined when not reported. */
   confidence?: number;
+  /** groq | faster-whisper — a run of local fallbacks means Groq is rate-limited. */
+  provider?: string;
 };
 
 export interface ISTTProvider {

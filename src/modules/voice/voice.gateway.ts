@@ -14,6 +14,7 @@ import {
   ConversationMemoryService,
 } from "../conversation/conversation-memory.service";
 import type { ChatTurn } from "../tutor/interfaces";
+import { normalizeReplyMode } from "../tutor/reply-mode";
 import { VoiceService } from "./voice.service";
 import { WebrtcService } from "./webrtc.service";
 
@@ -162,6 +163,11 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
         await this.voice.handleText(sessionId, String(msg.text || ""), { imageIds });
         return;
       }
+      if (type === "reply_mode") {
+        const mode = normalizeReplyMode(msg.mode);
+        if (mode) await this.voice.setReplyMode(sessionId, mode);
+        return;
+      }
       if (type === "session_end") {
         await this.voice.end(sessionId);
         client.sessionId = undefined;
@@ -213,6 +219,7 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
       },
       agentMode,
       conversationHistory: history,
+      replyMode: normalizeReplyMode(msg.replyMode ?? msg.reply_mode),
     });
     // A second session_start on the same socket must not leave the first call's live state behind.
     if (client.sessionId && client.sessionId !== session.id) {

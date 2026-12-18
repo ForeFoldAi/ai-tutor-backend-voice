@@ -32,11 +32,12 @@ export class WhisperSttProvider implements ISTTProvider {
       signal: AbortSignal.timeout(config.sttTimeoutMs),
     });
     if (!res.ok) throw new Error(`stt http ${res.status}`);
-    const body = (await res.json()) as { transcript?: string; confidence?: number };
+    const body = (await res.json()) as { transcript?: string; confidence?: number; provider?: string };
     const confidence = Number(body.confidence);
     return {
       text: String(body.transcript || "").trim(),
       confidence: Number.isFinite(confidence) ? confidence : undefined,
+      provider: body.provider,
     };
   }
 }
