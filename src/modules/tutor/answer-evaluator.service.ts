@@ -27,6 +27,31 @@ export function tokenSet(s: string): Set<string> {
 }
 
 /** Overlap heuristic — LLM path is used when an expected answer exists. */
+const POINT_STOP = new Set(
+  "the and for with from that this they them their there were was are has have had been into than then also its it's which who when where what why how because due very more most such some many other others".split(
+    " ",
+  ),
+);
+/** Content words cut to a 5-letter stem: "proximity"/"proximate", "developed"/"develops" match. */
+function stems(s: string): Set<string> {
+  return new Set(
+    (s.toLowerCase().match(/[a-z0-9]{3,}/g) || []).filter((w) => !POINT_STOP.has(w)).map((w) => w.slice(0, 5)),
+  );
+}
+
+/**
+ * Offline check that a spoken answer contains one point of a model answer: at least 40% of the
+ * point's content words (and two or more of them). Used when the LLM grader is unavailable.
+ */
+export function pointCovered(point: string, student: string): boolean {
+  const want = stems(point);
+  if (!want.size) return false;
+  const have = stems(student);
+  let hit = 0;
+  for (const w of want) if (have.has(w)) hit += 1;
+  return hit >= Math.min(2, want.size) && hit / want.size >= 0.4;
+}
+
 export function gradeByOverlap(expected: string, student: string): AnswerGrade {
   if (!student.trim()) return "UNCERTAIN";
   if (!expected.trim()) return "UNCERTAIN";
@@ -109,17 +134,58 @@ export function gradeNumeric(expected: string, student: string, question = ""): 
   const lead = numbersIn(words[0] || "");
   const leadsWithNumber = lead.length > 0 && (words.length === 1 || /[,.!;:]$/.test(words[0]));
   const claim = leadsWithNumber ? claims[0] : claims[claims.length - 1];
-  return Math.abs(e[0] - claim) < 1e-6 ? "CORRECT" : "INCORRECT";
+  const same = (a: number, b: number) => Math.abs(a - b) < 1e-6 * Math.max(1, Math.abs(b));
+  if (same(claim, e[0])) return "CORRECT";
+  // "10 to the power 2" for 100: every number in it is a question operand, so the
+  // claim above is the bare exponent. The value it names is the answer.
+  const ending = endingPowerValue(student);
+  if (ending !== null && same(ending, e[0])) return "CORRECT";
+  // Exponent-law question ("10^4 ÷ 10^2"): "4 minus 2, so 2" is the right method and the
+  // right exponent, one step short of the value. Half credit, not "not quite".
+  if (powerCount(question) >= 2 && Number.isInteger(claim) && claim >= 1) {
+    for (const b of new Set(operands.filter((n) => n >= 2 && Number.isInteger(n)))) {
+      if (same(b ** claim, e[0])) return "PARTIALLY_CORRECT";
+    }
+  }
+  return "INCORRECT";
+}
+
+const POWER_OP = /\^|\*\*|\bto the power\b|\braised to\b|\bsquared\b|\bcubed\b/gi;
+
+/** How many power operations a question has; two or more makes it an exponent-law question. */
+export function powerCount(question: string): number {
+  return (question || "").match(POWER_OP)?.length ?? 0;
+}
+
+/**
+ * Value of a power expression the reply ends on ("…so it's 10 to the power 2",
+ * "10^2", "10 squared"); null when it ends on anything else, so "2 to the 4 is 15"
+ * is still judged by its 15.
+ */
+export function endingPowerValue(student: string): number | null {
+  const t = (student || "").toLowerCase().replace(/[.!?,\s]+$/, "");
+  const m =
+    t.match(/(-?\d+(?:\.\d+)?)\s*(?:\^|\*\*|to the power(?: of)?|raised to(?: the power(?: of)?)?|to the)\s*(-?\d+)$/) ||
+    null;
+  if (m) return Number(m[1]) ** Number(m[2]);
+  const sq = t.match(/(-?\d+(?:\.\d+)?)\s*(squared|cubed)$/);
+  if (sq) return Number(sq[1]) ** (sq[2] === "squared" ? 2 : 3);
+  return null;
 }
 
 @Injectable()
 export class AnswerEvaluatorService {
   constructor(private readonly llm: LlmClient) {}
 
-  async grade(expected: string, student: string, question: string): Promise<AnswerGrade> {
+  async grade(
+    expected: string,
+    student: string,
+    question: string,
+    opts: { spokenCheck?: boolean } = {},
+  ): Promise<AnswerGrade> {
     const exact = gradeNumeric(expected, student, question);
     if (exact) return exact;
-    const fallback = gradeByOverlap(expected, student);
+    const fallback = opts.spokenCheck && pointCovered(expected, student) ? "CORRECT" : gradeByOverlap(expected, student);
     try {
       const raw = await this.llm.complete(
         [
@@ -128,6 +194,9 @@ export class AnswerEvaluatorService {
             content:
               "Classify the student reply to the question as CORRECT, PARTIALLY_CORRECT, INCORRECT, NOT_AN_ANSWER or UNCERTAIN. " +
               GRADING_RULES +
+              (opts.spokenCheck
+                ? " This is a quick spoken check right after a lesson: the reply is CORRECT when it states the key idea of the expected answer, even in a few simple words; do not require every detail or the exact terms."
+                : "") +
               ' If no expected answer is given, judge from the question itself. JSON only: {"grade":"..."}',
           },
           {
@@ -141,6 +210,43 @@ export class AnswerEvaluatorService {
     } catch {
       return fallback;
     }
+  }
+
+  /**
+   * Which of the expected points a spoken explanation or test answer covers (any wording).
+   * Used for the topic explain-back and exam questions, where one answer has several points.
+   */
+  async gradePoints(question: string, points: string[], student: string): Promise<{ covered: number[]; missed: string[] }> {
+    if (!points.length) return { covered: [], missed: [] };
+    const byOverlap = (): number[] => points.flatMap((p, i) => (pointCovered(p, student) ? [i] : []));
+    let covered: number[];
+    try {
+      const raw = await this.llm.complete(
+        [
+          {
+            role: "system",
+            content:
+              "A school student answered aloud (speech-to-text, so ignore spelling and grammar). For each numbered point, " +
+              "decide if the student's answer states that idea, in any words. Be fair but do not give credit for a point the answer does not contain. " +
+              'JSON only: {"covered":[numbers of the points the answer contains]}',
+          },
+          {
+            role: "user",
+            content: `Question: ${question}\nPoints:\n${points.map((p, i) => `${i + 1}. ${p}`).join("\n")}\nStudent: ${student}`,
+          },
+        ],
+        // Room for a fallback model that wraps the JSON or thinks first: 60 tokens cut it off.
+        200,
+      );
+      const m = raw.replace(/<think>[\s\S]*?<\/think>/g, "").match(/\{[^{}]*"covered"[^{}]*\}/);
+      const list = m ? (JSON.parse(m[0]).covered as unknown[]) : null;
+      covered = Array.isArray(list)
+        ? [...new Set(list.map((n) => Number(n) - 1).filter((n) => Number.isInteger(n) && n >= 0 && n < points.length))]
+        : byOverlap();
+    } catch {
+      covered = byOverlap();
+    }
+    return { covered, missed: points.filter((_, i) => !covered.includes(i)) };
   }
 
   /** Grade one utterance against every open item — the student may answer one, some, or all. */

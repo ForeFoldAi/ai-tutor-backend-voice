@@ -1,0 +1,506 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  advance,
+  afterCheck,
+  afterExam,
+  afterExplainBack,
+  afterHook,
+  examQuestions,
+  factPoint,
+  finish,
+  hookAgain,
+  isDontKnow,
+  isTopicRequest,
+  lessonCard,
+  lessonCommand,
+  lessonIntro,
+  looksLikeSideQuestion,
+  openLead,
+  activeCheck,
+  resumePrompt,
+  startLesson,
+  stepFigures,
+  stepSpeech,
+  testAnswers,
+  testRecallRequest,
+  topicPick,
+  toStudent,
+  glossHard,
+  type LessonState,
+  type TopicLessonPayload,
+} from "./topic-lesson";
+
+const step = (n: number, extra: Partial<TopicLessonPayload["plan"]> = {}) => ({
+  title: `Part title ${n}`,
+  pages: [5 + n],
+  explain: `Explanation number ${n} about Jamshedpur and iron ore deposits near Sakchi.`,
+  example: n === 1 ? "Kanchipuram is famous for silk sarees." : "Sakchi became Jamshedpur near iron ore deposits.",
+  connect: "It is like a shop near a main road.",
+  figures: n === 1 ? ["7.8", "7.99"] : [],
+  key_points: [`Key point ${n}`],
+  key_terms: [{ term: "Urbanisation", meaning: "rural to urban shift" }],
+  misconception: "Urbanisation is not only tall buildings.",
+  check: { type: "recall" as const, question: `Question ${n}?`, answer: `Answer ${n}` },
+  reteach: `Simpler explanation ${n}.`,
+  ...extra,
+});
+
+const payload: TopicLessonPayload = {
+  found: true,
+  topic_index: 3,
+  topic_title: "What Leads to Urbanisation?",
+  total_topics: 7,
+  next_topic_title: "Cities as Cultural Hubs",
+  plan: {
+    hook: "Why do some villages become big cities?",
+    steps: [step(1), step(2)],
+    explain_back: { prompt: "Explain the topic in your own words.", points: ["P1", "P2"] },
+    summary: ["S1.", "S2."],
+    exam_questions: [
+      { marks: 5, question: "Long question?", answer_points: ["a", "b", "c"] },
+      { marks: 1, question: "Define urbanisation.", answer_points: ["shift to cities"] },
+      { marks: 3, question: "Why did Jamshedpur grow?", answer_points: ["x", "y", "z"] },
+      { marks: 3, question: "Fourth?", answer_points: ["q"] },
+    ],
+  },
+  figures: { "7.8": { url: "/img/7.8.png", figure_number: "7.8" } },
+};
+
+const begin = (): LessonState => startLesson(payload)!;
+
+describe("topic lesson requests", () => {
+  it("recognises numbered, next and title requests", () => {
+    for (const t of [
+      "Let's start with topic 4.",
+      "start topic four",
+      "teach me the fourth topic",
+      "next topic",
+      "Explain What Leads to Urbanisation?",
+      "let's do the next topic",
+      "Can you teach me cities as cultural hubs",
+    ])
+      assert.equal(isTopicRequest(t), true, t);
+  });
+  it("leaves answers and ordinary questions alone", () => {
+    for (const t of ["Do you know about Jamshedpur?", "Because of iron ore", "4", "what is urbanisation?", "do it"])
+      assert.equal(isTopicRequest(t), false, t);
+  });
+});
+
+describe("lesson commands", () => {
+  it("maps short commands", () => {
+    assert.equal(lessonCommand("next please"), "next");
+    assert.equal(lessonCommand("skip this"), "next");
+    assert.equal(lessonCommand("explain it again"), "repeat");
+    assert.equal(lessonCommand("give me an example"), "example");
+    assert.equal(lessonCommand("stop the lesson"), "stop");
+    assert.equal(lessonCommand("give me a hint"), "hint");
+    assert.equal(lessonCommand("Because Sakchi was near iron ore"), null);
+    assert.equal(lessonCommand("next to the river"), null);
+  });
+  it("tells don't-know and side questions from answers", () => {
+    assert.equal(isDontKnow("I don't know"), true);
+    assert.equal(isDontKnow("um, not sure"), true);
+    assert.equal(isDontKnow("Iron ore"), false);
+    assert.equal(looksLikeSideQuestion("What does BPO mean?"), true);
+    assert.equal(looksLikeSideQuestion("what do you mean by megacity"), true);
+    assert.equal(looksLikeSideQuestion("Because it was near the coast"), false);
+    assert.equal(looksLikeSideQuestion("Is it 1875?"), false);
+    assert.equal(looksLikeSideQuestion("Is Gurugram in Haryana?"), true);
+  });
+});
+
+describe("lesson flow", () => {
+  it("opens with the hook, then teaches part 1 with its figure and question", () => {
+    const s = begin();
+    assert.equal(s.phase, "hook");
+    assert.match(lessonIntro(s), /teaching steps[\s\S]*Why do some villages/);
+    const out = afterHook(s);
+    assert.equal(out.state!.phase, "check");
+    assert.match(out.say, /Step 1 of 2: Part title 1\. Explanation number 1/);
+    assert.match(out.say, /Figure 7\.8/);
+    assert.match(out.say, /For example, Kanchipuram is famous/);
+    assert.match(out.say, /Now tell me: Question 1\?$/);
+    // Only figures that have an image are shown.
+    assert.deepEqual(
+      stepFigures(out.state!).map((f) => f.figure_number),
+      ["7.8"],
+    );
+  });
+
+  it("skips an example the explanation already tells", () => {
+    const s = { ...afterHook(begin()).state!, step: 1 };
+    assert.doesNotMatch(stepSpeech(s), /For example/);
+  });
+
+  it("says the example when the step's picture is drawn from its numbers", () => {
+    const ex = "Triangle with base 7 cm and height 4 cm has area 1/2 × 7 × 4 = 14 cm².";
+    const scene = { template: "triangle_half_rect", steps: ["Draw it."], params: { base: 7, height: 4 } };
+    const p = { ...payload, plan: { ...payload.plan, steps: [step(1, { move: "figure_read", example: ex, scene } as never)] } } as TopicLessonPayload;
+    const s = { ...afterHook(startLesson(p)!).state!, step: 0 };
+    assert.match(stepSpeech(s), /base 7 cm and height 4 cm/);
+    const plain = { ...payload, plan: { ...payload.plan, steps: [step(1, { move: "figure_read", example: ex } as never)] } } as TopicLessonPayload;
+    assert.doesNotMatch(stepSpeech({ ...afterHook(startLesson(plain)!).state!, step: 0 }), /base 7 cm/);
+  });
+
+  it("re-teaches once on a wrong answer, then gives the answer and moves on", () => {
+    let s = afterHook(begin()).state!;
+    const first = afterCheck(s, "INCORRECT");
+    assert.equal(first.state!.step, 0);
+    assert.equal(first.state!.attempts, 1);
+    assert.match(first.say, /another way\. Simpler explanation 1\. Now try again: Question 1\?/);
+    s = first.state!;
+    const second = afterCheck(s, "INCORRECT");
+    assert.equal(second.state!.step, 1);
+    assert.match(second.say, /The answer is: Answer 1\. Remember: Urbanisation is not only/);
+    assert.match(second.say, /Step 2 of 2/);
+    assert.deepEqual(second.state!.weak, [0]);
+    assert.equal(second.state!.asked, 1);
+    assert.equal(second.state!.correct, 0);
+  });
+
+  it("counts a right first answer and moves to the explain-back after the last part", () => {
+    let s = afterHook(begin()).state!;
+    s = afterCheck(s, "CORRECT").state!;
+    assert.equal(s.correct, 1);
+    const last = afterCheck(s, "CORRECT");
+    assert.equal(last.state!.phase, "explain_back");
+    assert.match(last.say, /whole topic.*Explain the topic in your own words/);
+    assert.equal(last.state!.correct, 2);
+  });
+
+  it("asks the three shortest test questions, then finishes with summary and next topic", () => {
+    let s: LessonState = { ...begin(), phase: "explain_back", step: 1 };
+    const eb = afterExplainBack(s, ["P2"], 1);
+    assert.match(eb.say, /1 of the 2 main ideas\. You also need: P2.*Question 1, for 1 mark: Define urbanisation\./);
+    s = eb.state!;
+    assert.deepEqual(
+      examQuestions(s).map((q) => q.marks),
+      [1, 3, 3],
+    );
+    s = afterExam(s, [], 1).state!;
+    assert.equal(s.exam, 1);
+    s = afterExam(s, ["y", "z"], 1).state!;
+    const end = afterExam(s, [], 1);
+    assert.equal(end.completed, true);
+    assert.equal(end.state!.phase, "done");
+    assert.match(end.say, /Here is the whole topic in short: S1\. S2\./);
+    assert.match(end.say, /Say "next topic" when ready/);
+  });
+
+  it("revises weak parts in the final summary", () => {
+    const s: LessonState = { ...begin(), phase: "exam", exam: 2, weak: [1] };
+    const end = afterExam(s, [], 1);
+    assert.match(end.say, /what was tricky: Key point 2/);
+  });
+
+  it("skipping gives the answer and continues", () => {
+    const s = afterHook(begin()).state!;
+    const out = advance(s, "Okay. The answer is: Answer 1.");
+    assert.equal(out.state!.step, 1);
+    assert.match(out.say, /^Okay\. The answer is: Answer 1\. Step 2 of 2/);
+  });
+
+  it("returns to the lesson question after a side question", () => {
+    const s = afterHook(begin()).state!;
+    assert.equal(resumePrompt(s), "Now, back to our lesson question: Question 1?");
+  });
+
+  it("puts notes and progress on the card", () => {
+    const s = afterHook(begin()).state!;
+    const card = lessonCard(s);
+    assert.equal(card.step, 1);
+    assert.equal(card.totalSteps, 2);
+    assert.deepEqual(card.keyPoints, ["Key point 1"]);
+    assert.equal(card.question, "Question 1?");
+    assert.equal(card.topicTitle, "What Leads to Urbanisation?");
+  });
+
+  it("shows only the opening question before part 1", () => {
+    const card = lessonCard(begin());
+    assert.equal(card.phase, "hook");
+    assert.equal(card.title, "Getting started");
+    assert.deepEqual(card.keyPoints, []);
+    assert.equal(card.question, "Why do some villages become big cities?");
+  });
+
+  it("refuses an empty plan", () => {
+    assert.equal(startLesson({ ...payload, plan: { ...payload.plan!, steps: [] } }), null);
+    assert.equal(startLesson({ ...payload, found: false }), null);
+  });
+});
+
+import { pointCovered } from "./answer-evaluator.service";
+describe("offline point grading", () => {
+  it("credits a point stated in other words", () => {
+    assert.equal(pointCovered("Sakchi was chosen for Asia's first steel plant due to proximity to iron ore.", "Sakchi had iron ore, so Tata set up a steel plant"), true);
+    assert.equal(pointCovered("Mumbai: BSE established in 1875 made it the financial capital.", "Mumbai has BSE and films"), false);
+    assert.equal(pointCovered("Population shift from rural to urban areas.", "Shift of people from rural to urban areas"), true);
+    assert.equal(pointCovered("Tata family developed it into a township with modern facilities.", "Sakchi had iron ore, so Tata set up a steel plant"), false);
+  });
+});
+
+describe("written lesson (text chat)", () => {
+  const text = (): LessonState => startLesson(payload, "text")!;
+  it("formats a part with heading, notes, terms and the question", () => {
+    const out = afterHook(text());
+    assert.match(out.say, /^Okay, let's find out\.\n\n### Step 1 of 2: Part title 1\nExplanation number 1/);
+    assert.match(out.say, /\*See Figure 7\.8 below\.\*/);
+    assert.match(out.say, /\*\*Write in your notes:\*\*\n- Key point 1/);
+    assert.match(out.say, /\*\*Word to know:\*\* \*\*Urbanisation\*\*: rural to urban shift/);
+    assert.match(out.say, /Urbanisation is not only/);
+    assert.doesNotMatch(out.say, /Everyday link/);
+    assert.match(out.say, /\*\*Your turn:\*\* Question 1\?$/);
+  });
+  it("lists missed exam points and ends with a summary", () => {
+    const s: LessonState = { ...text(), phase: "exam", exam: 2 };
+    const end = afterExam(s, ["x", "z"], 1);
+    assert.match(end.say, /also write: \n- x\n- z/);
+    assert.match(end.say, /### Topic summary\n- S1\.\n- S2\./);
+    assert.match(end.say, /Type \*\*next topic\*\*/);
+  });
+  it("keeps the spoken style by default", () => {
+    assert.equal(begin().style, "speech");
+    assert.doesNotMatch(afterHook(begin()).say, /\n|\*\*/);
+  });
+});
+
+describe("test practice feedback", () => {
+  const atExam = (): LessonState => ({ ...begin(), phase: "exam", exam: 0, attempts: 0 });
+
+  it("says a wrong test answer is wrong and gives one more try", () => {
+    const first = afterExam(atExam(), ["shift to cities"], 0);
+    assert.match(first.say, /^Not quite, that's not the answer\. .*Try once more: Define urbanisation\./);
+    assert.equal(first.state!.exam, 0);
+    const second = afterExam(first.state!, ["shift to cities"], 0);
+    assert.match(second.say, /^That's still not it\. In the exam, write these points: shift to cities\. Question 2, for 3 marks:/);
+    assert.equal(second.state!.exam, 1);
+    assert.equal(second.state!.asked, 1);
+    assert.equal(second.state!.correct, 0);
+  });
+
+  it("gives the answer at once on a skip, and scores half marks or more as right", () => {
+    const skipped = afterExam(atExam(), ["shift to cities"], 0, { reveal: true });
+    assert.match(skipped.say, /^Okay\. In the exam, write these points: shift to cities\./);
+    const s = afterExam(skipped.state!, ["z"], 2).state!;
+    assert.equal(s.asked, 2);
+    assert.equal(s.correct, 1);
+  });
+
+  it("speaks each point as its own sentence", () => {
+    const out = afterExam({ ...atExam(), exam: 1 }, ["x", "y."], 0, { reveal: true });
+    assert.match(out.say, /write these points: x\. y\. Question 3/);
+  });
+});
+
+describe("marking notes become facts", () => {
+  it("drops 'Mentions' / 'Explains that' from points", () => {
+    assert.equal(factPoint("Mentions the 'paradox of plenty' or 'resource curse'."), "The 'paradox of plenty' or 'resource curse'.");
+    assert.equal(factPoint("Explains that lack of industry prevents value addition."), "Lack of industry prevents value addition.");
+    assert.equal(factPoint("States that India invests in industries."), "India invests in industries.");
+    assert.equal(factPoint("Natural resource curse"), "Natural resource curse");
+    const s = startLesson({
+      ...payload,
+      plan: { ...payload.plan!, explain_back: { prompt: "Explain.", points: ["Notes that governance matters."] } },
+    })!;
+    assert.deepEqual(s.plan.explain_back.points, ["Governance matters."]);
+  });
+});
+
+describe("after the topic: test questions on request", () => {
+  it("recognises requests about the test", () => {
+    assert.equal(testRecallRequest("Can you tell me the answers of 3 questions?"), "all");
+    assert.equal(testRecallRequest("I mean first question.."), 0);
+    assert.equal(testRecallRequest("Master question."), "all");
+    assert.equal(testRecallRequest("I need a question and an answer"), "all");
+    assert.equal(testRecallRequest("what was question 2"), 1);
+    assert.equal(testRecallRequest("tell me the answer to the third question"), 2);
+    assert.equal(testRecallRequest("next topic"), null);
+    assert.equal(testRecallRequest("quiz me"), null);
+    assert.equal(testRecallRequest("what is the answer to why cities grow"), null);
+  });
+
+  it("repeats the questions with their answers and offers the next topic", () => {
+    const done = finish({ ...begin(), phase: "exam", exam: 3 }).state!;
+    const all = testAnswers(done, "all");
+    assert.match(all.say, /Question 1, for 1 mark: Define urbanisation\. Answer: shift to cities\. Question 2, for 3 marks: Why did Jamshedpur grow\? Answer: x\. y\. z\./);
+    assert.match(all.say, /say "next topic" to start Cities as Cultural Hubs|Say "next topic" when ready/);
+    const one = testAnswers(done, 1);
+    assert.match(one.say, /^Sure, here is question 2 with its answer\. Question 2, for 3 marks/);
+    assert.doesNotMatch(one.say, /Define urbanisation/);
+  });
+});
+
+describe("student did not follow", () => {
+  it("treats 'I didn't get what you said' as asking again, not as an answer", () => {
+    for (const u of [
+      "I didn't get what you have said.",
+      "I didn't understand",
+      "i didn't understood",
+      "i dont get u",
+      "not understood",
+      "I still don't understand",
+      "I'm confused",
+      "pardon?",
+      "what did you say",
+      "Sorry, I didn't catch that",
+      "can you repeat the question",
+    ])
+      assert.equal(lessonCommand(u), "repeat", u);
+    assert.equal(lessonCommand("I didn't get any petrol"), null);
+  });
+
+  it("asks the opening question again instead of praising", () => {
+    const out = hookAgain(begin());
+    assert.equal(out.state!.phase, "hook");
+    assert.match(out.say, /^No problem, let me ask again\. Why do some villages become big cities\? .*say "skip"/);
+    assert.doesNotMatch(out.say, /Good thinking/);
+  });
+});
+
+describe("examples are not doubled", () => {
+  const withText = (explain: string, example: string): LessonState => ({
+    ...begin(),
+    phase: "check",
+    plan: { ...begin().plan, steps: [step(1, { explain, example, connect: "" } as never), step(2)] },
+  });
+
+  it("skips a textbook example the explanation already gives in other words", () => {
+    const s = withText(
+      "Restoration means returning to a healthy state, like a cut healing or a forest recovering after a wildfire.",
+      "A cut on your skin normally heals, and a forest recovers after a wildfire.",
+    );
+    assert.doesNotMatch(stepSpeech(s), /cut on your skin/);
+    assert.doesNotMatch(stepSpeech({ ...s, style: "text" }), /Example from your textbook/);
+  });
+
+  it("says 'Another example' when the explanation already has a 'For example'", () => {
+    const s = withText(
+      "Regeneration creates new life. For example, planting original trees restores food for birds.",
+      "A cut on your skin normally heals.",
+    );
+    const say = stepSpeech(s);
+    assert.match(say, /Another example from your textbook: A cut on your skin normally heals\./);
+    assert.equal(say.match(/For example/g)?.length, 1);
+  });
+});
+
+describe("picking a topic from the list", () => {
+  const asked = "6. Responsible and Wise Use of Natural Resources: Stewardship. Which topic would you like to learn first?";
+  it("reads a bare number or ordinal after the tutor asked which topic", () => {
+    assert.equal(topicPick("3", asked), "start topic 3");
+    assert.equal(topicPick("3.", asked), "start topic 3");
+    assert.equal(topicPick("the third one", asked), "start topic 3");
+    assert.equal(topicPick("Number two please", asked), "start topic 2");
+    assert.equal(topicPick("3rd", asked), "start topic 3");
+    assert.equal(topicPick("first", "Which topic should we start with?"), "start topic 1");
+  });
+  it("ignores numbers when the tutor did not ask for a topic", () => {
+    assert.equal(topicPick("3", "What is 1 + 2?"), null);
+    assert.equal(topicPick("3 resources are renewable", asked), null);
+  });
+});
+
+describe("lesson text speaks to the student", () => {
+  it("turns teacher notes about students into advice", () => {
+    assert.equal(
+      toStudent("Students often think restoration and regeneration are the same; restoration fixes damage, while regeneration creates new life."),
+      "Don't think restoration and regeneration are the same. In fact, restoration fixes damage, while regeneration creates new life.",
+    );
+    assert.equal(toStudent("Students may confuse renewable with unlimited."), "Don't confuse renewable with unlimited.");
+    assert.equal(toStudent("Don't mix them up."), "Don't mix them up.");
+    assert.equal(toStudent(""), "");
+  });
+});
+
+describe("hard words get a plain meaning", () => {
+  it("adds the meaning once, in brackets for text and spoken for voice", () => {
+    const text = { ...begin(), style: "text" as const };
+    assert.equal(
+      glossHard("Most of India has abundant sunshine. Abundant rain too.", text),
+      "Most of India has abundant (plenty of) sunshine. Abundant rain too.",
+    );
+    assert.equal(glossHard("Soil replenishes naturally.", begin()), "Soil replenishes, meaning fills up again, naturally.");
+    assert.equal(glossHard("Forests deplete.", begin()), "Forests deplete, meaning uses up.");
+  });
+  it("skips words a key term or the sentence already explains", () => {
+    const text = { ...begin(), style: "text" as const };
+    assert.equal(glossHard("An ecosystem is a community.", text, ["Ecosystem"]), "An ecosystem is a community.");
+    assert.equal(glossHard("An ecosystem (a community) works.", text), "An ecosystem (a community) works.");
+    assert.equal(glossHard("Plain words only.", text), "Plain words only.");
+    assert.equal(
+      glossHard("If we cut trees too fast, we deplete them. Deplete means use up completely.", text),
+      "If we cut trees too fast, we deplete them. Deplete means use up completely.",
+    );
+  });
+});
+
+describe("tutor review fixes", () => {
+  it("matches the opener to the student's reply to the hook", () => {
+    assert.equal(openLead("no"), "No problem, let's imagine it together.");
+    assert.equal(openLead("nope, never"), "No problem, let's imagine it together.");
+    assert.equal(openLead("yes I did"), "Nice, so you've seen it yourself. Let's look closer.");
+    assert.equal(openLead("it would tear into pieces"), "Interesting thought. Let's check it.");
+    assert.equal(openLead("ok"), "Okay, let's find out.");
+    assert.doesNotMatch(afterHook(begin(), openLead("no")).say, /Good thinking/);
+  });
+
+  it("shows no Idea counter in the step heading, card or intro", () => {
+    const s = { ...begin(), phase: "check" as const };
+    assert.doesNotMatch(stepSpeech(s), /Idea \d+ of/);
+    assert.doesNotMatch(lessonIntro(begin()), /big idea/);
+    assert.equal((lessonCard(s) as Record<string, unknown>).ideaIndex, undefined);
+  });
+
+  it("names a multi-panel figure once and shows every panel", () => {
+    const p: TopicLessonPayload = {
+      ...payload,
+      plan: { ...payload.plan, steps: [step(1, { figures: ["7.8", "7.8(2)"] }), step(2)] },
+      figures: {
+        "7.8": { url: "/img/7.8.png", figure_number: "7.8" },
+        "7.8(2)": { url: "/img/7.8_p2.png", figure_number: "7.8" },
+      },
+    };
+    const s = { ...startLesson(p, "text")!, phase: "check" as const };
+    assert.match(stepSpeech(s), /See Figure 7\.8 below/);
+    assert.doesNotMatch(stepSpeech(s), /7\.8\(2\)/);
+    assert.equal(stepFigures(s).length, 2);
+  });
+
+  it("does not promise a sort widget that does not exist", () => {
+    const p = { ...payload, plan: { ...payload.plan, steps: [step(1, { move: "sort" }), step(2)] } };
+    const s = { ...startLesson(p, "text")!, phase: "check" as const };
+    assert.doesNotMatch(stepSpeech(s), /Sort or match/);
+  });
+
+  it("echoes a short partly-right answer", () => {
+    const s = { ...begin(), phase: "check" as const };
+    const out = afterCheck(s, "PARTIALLY_CORRECT", "tricks of maps");
+    assert.match(out.say, /right track with "tricks of maps"\. To make it complete: Answer 1\./);
+    const long = afterCheck(s, "PARTIALLY_CORRECT", "one two three four five six seven eight nine ten eleven");
+    assert.match(long.say, /Good, you have the main idea/);
+  });
+
+  it("asks the easier question after a wrong first try, and grades against it", () => {
+    const easier = { question: "Who draws maps?", answer: "A cartographer" };
+    const p = {
+      ...payload,
+      plan: {
+        ...payload.plan,
+        steps: [step(1, { check: { type: "understand", question: "Why do maps disagree?", answer: "Each keeps different things true", easier } }), step(2)],
+      },
+    };
+    const s = { ...startLesson(p, "text")!, phase: "check" as const };
+    const wrong = afterCheck(s, "INCORRECT");
+    assert.match(wrong.say, /Let's try an easier one:.*Who draws maps\?/s);
+    assert.deepEqual(activeCheck(wrong.state), easier);
+    const final = afterCheck(wrong.state, "INCORRECT");
+    assert.match(final.say, /The answer is: A cartographer\./);
+  });
+
+  it("asks the same question again when there is no easier one", () => {
+    const s = { ...begin(), phase: "check" as const };
+    assert.match(afterCheck(s, "INCORRECT").say, /try again:.*Question 1\?/is);
+  });
+});

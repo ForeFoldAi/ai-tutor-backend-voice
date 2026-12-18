@@ -149,3 +149,30 @@ describe("short echo of the tutor's question", () => {
     assert.equal(isShortQuestionEcho("What do you get?", "Photosynthesis makes food."), false);
   });
 });
+
+import { expectsNumericAnswer, fixNumberHomophones, padShortClip } from "./stt-quality";
+
+describe("number sound-alikes while a numeric answer is expected", () => {
+  it("repairs the screenshot cases", () => {
+    assert.equal(fixNumberHomophones("Do!", true), "2!");
+    assert.equal(fixNumberHomophones("4 - 2. Do!", true), "4 - 2. 2!");
+    assert.equal(fixNumberHomophones("Do do do do do do do do do.", true), "2");
+    assert.equal(fixNumberHomophones("Ten to the power do", true), "10 to the power 2");
+    assert.equal(fixNumberHomophones("The answer is for", true), "The answer is 4");
+  });
+  it("never touches real sentences or non-numeric turns", () => {
+    assert.equal(fixNumberHomophones("Do you mean 10 to the power 2?", true), "Do you mean 10 to the power 2?");
+    assert.equal(fixNumberHomophones("Do it again", true), "Do it again");
+    assert.equal(fixNumberHomophones("I don't know", true), "I don't know");
+    assert.equal(fixNumberHomophones("Do!", false), "Do!");
+  });
+  it("detects a numeric question", () => {
+    assert.equal(expectsNumericAnswer("What is 10 to the power 4 ÷ 10 to the power 2?", "Mathematics"), true);
+    assert.equal(expectsNumericAnswer("Ready to try one?", "Mathematics"), false);
+    assert.equal(expectsNumericAnswer("What did the king say?", "English", true), false);
+  });
+  it("pads only short clips", () => {
+    assert.equal(padShortClip(new Int16Array(8000)).length, 8000 + 8000);
+    assert.equal(padShortClip(new Int16Array(32000)).length, 32000);
+  });
+});

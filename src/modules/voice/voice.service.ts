@@ -14,6 +14,7 @@ import {
 } from "../conversation/conversation-memory.service";
 import { SessionOwnershipService } from "../conversation/session-ownership.service";
 import { ConversationSummaryService } from "../conversation/conversation-summary.service";
+import { appendStudentLog } from "../conversation/conversation-memory.service";
 import { ProgressService } from "../progress/progress.service";
 import { RagClient, RagAuthError, RagResult, mergeImages } from "../rag/rag.client";
 import type { QuizItem, RagRelatedImage } from "../tutor/interfaces";
@@ -41,7 +42,48 @@ import type { DialogueAct } from "../tutor/reply-intent";
 import { followupIntent, isRecallQuestion, quizCount, topicFromQuestion } from "../tutor/query-rewriter";
 import { NestFollowupIntent } from "../tutor/interfaces";
 import { RecallService } from "../tutor/recall.service";
-import { AnswerGrade, ChatTurn, SessionScope } from "../tutor/interfaces";
+import {
+  advance,
+  bare,
+  afterAskFirst,
+  afterCheck,
+  afterExam,
+  afterExplainBack,
+  afterHook,
+  openLead,
+  currentCheck,
+  currentInteractive,
+  currentScene,
+  sceneMathLesson,
+  examQuestions,
+  exampleFor,
+  finish,
+  hintFor,
+  isDontKnow,
+  isTopicRequest,
+  jumpToStep,
+  lessonCard,
+  lessonCommand,
+  lessonContextForChat,
+  lessonIntro,
+  lessonOpening,
+  listStepsOutcome,
+  looksLikeSideQuestion,
+  parseJumpStep,
+  repeatStep,
+  resumePrompt,
+  startLesson,
+  stepFigures,
+  stepSpeech,
+  type LessonOutcome,
+  type LessonState,
+  testAnswers,
+  testRecallRequest,
+  hookAgain,
+  topicPick,
+} from "../tutor/topic-lesson";
+import { AnswerGrade, ChatTurn, SessionScope, TutorAction } from "../tutor/interfaces";
+import { WHICH_TOPIC_SPEECH, type ReplyMode } from "../tutor/reply-mode";
 import { turnStillActive } from "../tutor/turn-commit";
 import {
   assistantTranscript,
@@ -59,6 +101,9 @@ import {
   postprocessTranscript,
   stripLeadIn,
   trimTrailingHang,
+  expectsNumericAnswer,
+  fixNumberHomophones,
+  padShortClip,
 } from "./stt-quality";
 import { confirmReply, confirmationLine, needsConfirmation } from "./stt-confirm";
 import { callCommand } from "./call-commands";
@@ -227,6 +272,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     scope: SessionScope;
     agentMode?: AssistantAgentMode;
     conversationHistory?: ChatTurn[];
+    replyMode?: ReplyMode;
   }): Promise<VoiceSession> {
     if (this.draining) throw new Error("server_draining");
     const id = randomUUID();
@@ -242,7 +288,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       accessToken: opts.token,
       scope: opts.scope,
       agentMode: opts.agentMode,
+      replyMode: opts.replyMode,
       recentMessages: history,
+      studentLog: history.filter((t) => t.role === "user").map((t) => t.content),
       state: "IDLE",
     });
     await this.memory.save(session);
@@ -469,6 +517,27 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     void this.enqueueTurn(live.sessionId, () => this.handleUtterance(live.sessionId, merged, gen));
   }
 
+  /**
+   * Normal reply / Topic lesson toggle. Normal pauses a running lesson (progress kept);
+   * Topic lesson picks a paused one up again where the student stopped.
+   */
+  async setReplyMode(sessionId: string, mode: ReplyMode): Promise<void> {
+    const session = await this.memory.get(sessionId);
+    if (!session || session.replyMode === mode) return;
+    session.replyMode = mode;
+    const lesson = session.lesson;
+    const unfinished = !!lesson && lesson.phase !== "done";
+    if (mode === "normal" && unfinished && !lesson!.paused) {
+      session.lesson = { ...lesson!, paused: true };
+      this.live.get(sessionId)?.emit("lesson_step", { turnId: this.live.get(sessionId)?.turnId ?? 0, card: null });
+    }
+    await this.memory.save(session);
+    voiceLog(`reply_mode_${mode}`, { sessionId });
+    if (mode === "lesson" && unfinished && lesson!.paused) {
+      await this.handleText(sessionId, `Continue topic ${lesson!.topicIndex + 1}`, { filler: false });
+    }
+  }
+
   async handleText(
     sessionId: string,
     text: string,
@@ -572,11 +641,17 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
 
     let text = "";
     let confidence: number | undefined;
+    let provider: string | undefined;
+    const lastAssistant = [...(session.recentMessages || [])]
+      .reverse()
+      .find((t) => t.role === "assistant")?.content || "";
+    // Waiting on a number: bias Whisper toward digits and repair "do" -> 2 afterwards.
+    const expectNumber = expectsNumericAnswer(lastAssistant, session.scope.subject, session.tutor.awaitingAnswer);
     try {
-      ({ text, confidence } = await this.stt.transcribe(pcm, {
+      ({ text, confidence, provider } = await this.stt.transcribe(padShortClip(pcm, PCM_SAMPLE_RATE), {
         token: session.accessToken,
         subject: session.scope.subject,
-        prompt: sttPrompt(session),
+        prompt: sttPrompt(session, { expectNumber }),
       }));
     } catch (err) {
       this.log.warn(`stt ${err}`);
@@ -584,12 +659,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       await this.speak(sessionId, MSG.sttFail);
       return;
     }
-    voiceLog("stt", { sessionId, studentId: session.studentId, sttMs: Date.now() - t0 });
+    voiceLog("stt", { sessionId, studentId: session.studentId, sttMs: Date.now() - t0, sttProvider: provider, sttConfidence: confidence });
     if (superseded()) return;
-    text = stripLeadIn(postprocessTranscript(text, session.scope.subject));
-    const lastAssistant = [...(session.recentMessages || [])]
-      .reverse()
-      .find((t) => t.role === "assistant")?.content || "";
+    text = fixNumberHomophones(stripLeadIn(postprocessTranscript(text, session.scope.subject)), expectNumber);
+    if (expectNumber && isPrimerEcho(text)) text = "";
     const unsure = isLowConfidenceShort(text, confidence, config.sttMinShortConfidence, {
       awaitingAnswer: session.tutor.awaitingAnswer || /\?\s*$/.test(lastAssistant.trim()),
     });
@@ -766,6 +839,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     let retrievedIds: string[] = [];
     let pages: number[] = [];
     const recall = isRecallQuestion(utterance);
+    /** Lesson question asked again after a side question was answered. */
+    let lessonResume = "";
+    let lessonHandled = false;
 
     try {
       // Graded up front so a statement about something else ("India became independent
@@ -790,9 +866,23 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       // This wins even while awaiting an answer — "what was the question
       // again?" must not be graded as a wrong answer. awaitingAnswer is left
       // set, so the tutor still expects the real answer next turn.
-      if (recall) {
+      // Topic lesson mode: "start topic 4" / "next topic" / "Explain <topic title>" opens a
+      // step-by-step lesson; while one runs, replies are its answers, commands or side questions.
+      const lessonOut =
+        !recall && !opts.synthetic ? await this.lessonTurn(session, utterance, live, speech, turnId, signal) : null;
+      if (lessonOut && "resume" in lessonOut) {
+        lessonResume = lessonOut.resume;
+        (session as VoiceSession & { lessonContext?: string }).lessonContext = lessonOut.lessonContext;
+      }
+      if (lessonOut && "reply" in lessonOut) {
+        lessonHandled = true;
+        action = lessonOut.action;
+        reply = lessonOut.reply;
+        tail = lessonOut.tail;
+        if (session.tutor.awaitingAnswer) setQuiz(session, []);
+      } else if (recall) {
         action = "RECALL";
-        reply = await this.recall.answer(utterance, history, session.summary);
+        reply = await this.recall.answer(utterance, history, session.summary, session.studentLog);
       } else if (dialogueAct && action !== "EVALUATE") {
         // LLM-first: closing / ack / intro — skip rewriter + chapter RAG.
         // Not used while EVALUATE is active ("yes" must still be graded).
@@ -936,8 +1026,17 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         }
       }
 
+      if (lessonResume && reply) {
+        tail = tail ? `${tail} ${lessonResume}` : lessonResume;
+        reply = `${reply} ${lessonResume}`;
+        delete (session as VoiceSession & { lessonContext?: string }).lessonContext;
+      }
+      // The lesson asks its own questions: no extra check-ins while one is running.
+      const inLesson = lessonHandled || (!!session.lesson && !session.lesson.paused && session.lesson.phase !== "done");
+
       session.tutor.turnsSinceCheck += 1;
       const skipScriptedQuiz =
+        inLesson ||
         replyIntent === "CLOSING" ||
         replyIntent === "DONT_KNOW" ||
         !!dialogueAct ||
@@ -961,6 +1060,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         action = "ASK_QUESTION";
         live?.emit("question_generated", { question: q.question });
       } else if (
+        !inLesson &&
         !session.tutor.awaitingAnswer &&
         replyIntent !== "CLOSING" &&
         // CONTINUE_LESSON included: quiz feedback often moves on with "Now try 7 plus 8 plus 9?",
@@ -1003,6 +1103,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           [...history, { role: "assistant", content: reply }]
         : [...history, { role: "user", content: utterance }, { role: "assistant", content: reply }];
       session.recentMessages = turns;
+      if (!opts.synthetic) session.studentLog = appendStudentLog(session.studentLog, utterance);
       await this.memory.save(session);
 
       voiceLog("turn", {
@@ -1041,7 +1142,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         await this.speak(sessionId, reply, { turnId, signal, action });
       }
       // Fold + DB writes after the reply is out; the turn queue still finishes them before the next turn.
-      session.summary = await this.summary.maybeFold(turns, session.summary);
+      const folded = await this.summary.fold(session.recentMessages, session.summary);
+      session.summary = folded.summary;
+      session.recentMessages = folded.recent;
       if (!opts.synthetic) {
         await this.progress.recordMessage(session.conversationId, "user", utterance);
       }
@@ -1065,6 +1168,235 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         this.clearFiller(live);
       }
     }
+  }
+
+  /**
+   * One turn of topic lesson mode, or null when this turn is not part of a lesson.
+   * {resume} = answer the side question normally, then ask the lesson question again.
+   */
+  private async lessonTurn(
+    session: VoiceSession,
+    utterance: string,
+    live: Live | undefined,
+    speech: SpeechStream,
+    turnId: number,
+    signal: AbortSignal | undefined,
+  ): Promise<
+    | { reply: string; tail: string; action: TutorAction }
+    | { resume: string; lessonContext: string }
+    | null
+  > {
+    // Normal reply toggle: no lesson starts or runs; a paused one waits for the switch back.
+    if (session.replyMode === "normal") return null;
+    const lesson = session.lesson;
+    const active = !!lesson && !lesson.paused && lesson.phase !== "done";
+    // "3" right after "Which topic should we start with?" picks topic 3.
+    if (!active) {
+      const lastTutor = [...(session.recentMessages || [])].reverse().find((m) => m.role === "assistant")?.content || "";
+      utterance = topicPick(utterance, lastTutor) ?? utterance;
+    }
+
+    const lessonMode = session.replyMode === "lesson" && !active;
+    if (isTopicRequest(utterance) || lessonMode) {
+      // Lesson mode: an ordinary question ("what is urbanisation?") opens the topic that teaches it.
+      const resolved = await this.rag.topicLesson({
+        token: session.accessToken,
+        scope: session.scope,
+        topicRef: utterance,
+        currentIndex: lesson?.topicIndex,
+        resolveOnly: true,
+        matchContent: lessonMode,
+        signal,
+      });
+      if (resolved) {
+        // The same topic again ("continue topic 4") resumes where the student left off.
+        if (lesson && lesson.topicIndex === resolved.topic_index && lesson.phase !== "done") {
+          const resumed: LessonState = { ...lesson, paused: false } as LessonState;
+          session.lesson = resumed;
+          const say =
+            resumed.phase === "check" ? `Let's continue topic ${resumed.topicIndex + 1}. ${stepSpeech(resumed)}` : resumePrompt(resumed);
+          return this.lessonReply(session, live, speech, turnId, { state: resumed, say, showFigures: true }, "");
+        }
+        const opening = lessonOpening(resolved.topic_index, resolved.topic_title);
+        this.streamSay(live, session, speech, opening);
+        const full = await this.rag.topicLesson({
+          token: session.accessToken,
+          scope: session.scope,
+          topicIndex: resolved.topic_index,
+          signal,
+        });
+        const state = full ? startLesson(full) : null;
+        if (!state) {
+          // No plan (pages not found / LLM down): answer as a normal turn after the opening.
+          voiceLog("lesson_unavailable", { sessionId: session.id, topic: resolved.topic_title });
+          return { resume: "", lessonContext: "" };
+        }
+        this.prefetchTopic(session, state.topicIndex + 1);
+        voiceLog("lesson_start", { sessionId: session.id, topic: state.topicTitle, steps: state.plan.steps.length });
+        return this.lessonReply(session, live, speech, turnId, { state, say: lessonIntro(state), showFigures: true }, opening);
+      }
+    }
+    // Topic just finished: "answers of the 3 questions" / "first question" mean the practice test.
+    if (lesson && !lesson.paused && lesson.phase === "done") {
+      const which = testRecallRequest(utterance);
+      if (which !== null) return this.lessonReply(session, live, speech, turnId, testAnswers(lesson, which), "");
+    }
+    if (lessonMode) return { reply: WHICH_TOPIC_SPEECH, tail: "", action: "ASK_QUESTION" };
+    if (!active || !lesson) return null;
+
+    const cmd = lessonCommand(utterance);
+    if (cmd === "stop") {
+      session.lesson = { ...lesson, paused: true };
+      live?.emit("lesson_step", { turnId, card: null });
+      const say = `Okay, we'll pause here. You were on step ${lesson.step + 1} of topic ${lesson.topicIndex + 1}. Say "continue topic ${lesson.topicIndex + 1}" whenever you want to carry on.`;
+      return { reply: say, tail: "", action: "ANSWER" };
+    }
+    if (cmd === "list_steps" || cmd === "roadmap") {
+      return this.lessonReply(session, live, speech, turnId, listStepsOutcome(lesson), "");
+    }
+    if (cmd === "jump") {
+      const idx = parseJumpStep(utterance);
+      if (idx != null) return this.lessonReply(session, live, speech, turnId, jumpToStep(lesson, idx), "");
+    }
+
+    const resumeSide = (): { resume: string; lessonContext: string } => ({
+      resume: resumePrompt(lesson),
+      lessonContext: lessonContextForChat(lesson),
+    });
+
+    let out: LessonOutcome | null = null;
+    switch (lesson.phase) {
+      case "hook":
+        if (cmd === "next") out = afterHook(lesson, "Okay, let's start.");
+        else if (cmd === "repeat") out = hookAgain(lesson);
+        else if (isDontKnow(utterance)) out = afterHook(lesson, "No problem, let's find out together.");
+        else if (looksLikeSideQuestion(utterance)) return resumeSide();
+        else out = afterHook(lesson, openLead(utterance));
+        break;
+      case "check": {
+        if (lesson.askFirstPending) {
+          if (cmd === "next") out = afterAskFirst(lesson, "Okay, let's find out.");
+          else if (cmd === "repeat" || cmd === "example" || cmd === "hint") out = afterAskFirst(lesson, "Okay, here is the idea.");
+          else if (isDontKnow(utterance)) out = afterAskFirst(lesson, "No problem, let's find out together.");
+          else if (looksLikeSideQuestion(utterance)) return resumeSide();
+          else out = afterAskFirst(lesson, openLead(utterance));
+          break;
+        }
+        const check = currentCheck(lesson);
+        if (!check) break;
+        if (cmd === "next") out = advance(lesson, `Okay. The answer is: ${bare(check.expected)}.`);
+        else if (cmd === "repeat") out = repeatStep(lesson);
+        else if (cmd === "example") out = exampleFor(lesson);
+        else if (cmd === "hint") out = hintFor(lesson);
+        else if (isDontKnow(utterance)) out = afterCheck(lesson, "INCORRECT");
+        else if (looksLikeSideQuestion(utterance)) return resumeSide();
+        else {
+          const grade = await this.evaluator.grade(check.expected, utterance, check.question, { spokenCheck: true });
+          if (grade === "NOT_AN_ANSWER") return resumeSide();
+          out = afterCheck(lesson, grade === "UNCERTAIN" ? "PARTIALLY_CORRECT" : grade, utterance);
+          void this.progress.recordGrade({
+            studentId: session.studentId,
+            classLevel: session.scope.classLevel,
+            subject: session.scope.subject,
+            chapter: session.scope.chapterNames[0] || "",
+            topic: `${lesson.topicTitle}: ${lesson.plan.steps[lesson.step]?.title || ""}`,
+            grade: grade === "UNCERTAIN" ? "PARTIALLY_CORRECT" : grade,
+            difficulty: session.tutor.difficulty,
+            sessionId: session.id,
+          });
+        }
+        break;
+      }
+      case "explain_back": {
+        const pts = lesson.plan.explain_back.points;
+        if (cmd === "next" || isDontKnow(utterance)) out = afterExplainBack(lesson, pts, 0);
+        else if (cmd === "repeat") out = repeatStep(lesson);
+        else if (looksLikeSideQuestion(utterance)) return resumeSide();
+        else {
+          const g = await this.evaluator.gradePoints(lesson.plan.explain_back.prompt, pts, utterance);
+          out = afterExplainBack(lesson, g.missed, g.covered.length);
+        }
+        break;
+      }
+      case "exam": {
+        const q = examQuestions(lesson)[lesson.exam];
+        if (!q) out = finish(lesson);
+        else if (cmd === "next" || isDontKnow(utterance)) out = afterExam(lesson, q.answer_points, 0, { reveal: true });
+        else if (cmd === "repeat") out = repeatStep(lesson);
+        else if (looksLikeSideQuestion(utterance)) return resumeSide();
+        else {
+          const g = await this.evaluator.gradePoints(q.question, q.answer_points, utterance);
+          out = afterExam(lesson, g.missed, g.covered.length);
+        }
+        break;
+      }
+    }
+    if (!out) return null;
+    return this.lessonReply(session, live, speech, turnId, out, "");
+  }
+
+  /** Apply a lesson outcome: new state, card + figures on screen, the words to speak. */
+  private lessonReply(
+    session: VoiceSession,
+    live: Live | undefined,
+    speech: SpeechStream,
+    turnId: number,
+    out: LessonOutcome,
+    spokenAlready: string,
+  ): { reply: string; tail: string; action: TutorAction } {
+    session.lesson = out.state ?? undefined;
+    const state = out.state;
+    if (state && live) {
+      live.emit("lesson_step", { turnId, card: lessonCard(state) });
+      const figs = out.showFigures && state.phase === "check" ? stepFigures(state) : [];
+      if (figs.length) {
+        rememberFigures(session, figs);
+        live.emit("related_images", { images: figs, turnId });
+      }
+      const scene = out.showFigures ? currentScene(state) : undefined;
+      const interactive = out.showFigures && !scene ? currentInteractive(state) : undefined;
+      if (scene) {
+        // Checked, code-drawn step picture: no lookup needed, same panel as the text tutor.
+        this.emitMathLesson(live, speech, undefined, sceneMathLesson(scene, session.scope.classLevel || ""), "");
+      } else if (interactive) {
+        void this.rag
+          .topicLessonInteractive({
+            token: session.accessToken,
+            scope: session.scope,
+            kind: interactive.kind,
+            query: interactive.query,
+            experimentType: interactive.experimentType,
+            topicKey: interactive.topicKey,
+          })
+          .then((panel) => {
+            if (!panel || !live) return;
+            if (panel.mathLesson) this.emitMathLesson(live, speech, undefined, panel.mathLesson, "");
+            if (panel.scienceExperiment)
+              this.emitScienceExperiment(live, speech, undefined, panel.scienceExperiment, "");
+          })
+          .catch(() => undefined);
+      }
+    }
+    if (out.completed && state) {
+      void this.rag.completeTopic(session.accessToken, session.scope, state.topicIndex);
+      // Persist weak steps for spaced revisit (Phase 5).
+      if (state.weak.length) {
+        (session as VoiceSession & { weakLessonGoals?: Record<string, number[]> }).weakLessonGoals = {
+          ...((session as VoiceSession & { weakLessonGoals?: Record<string, number[]> }).weakLessonGoals || {}),
+          [state.topicTitle]: state.weak,
+        };
+      }
+      voiceLog("lesson_complete", { sessionId: session.id, topic: state.topicTitle, correct: state.correct, asked: state.asked });
+    }
+    const reply = spokenAlready ? `${spokenAlready} ${out.say}` : out.say;
+    // Already-spoken text is not said again: only the rest goes out as the tail.
+    return { reply, tail: speech.dispatched > 0 ? out.say : "", action: state?.phase === "check" ? "EXPLAIN" : "ASK_QUESTION" };
+  }
+
+  /** Build the next topic's plan in the background so "next topic" starts at once. */
+  private prefetchTopic(session: VoiceSession, topicIndex: number): void {
+    if (topicIndex >= (session.lesson?.totalTopics ?? Infinity)) return;
+    void this.rag.topicLesson({ token: session.accessToken, scope: session.scope, topicIndex }).catch(() => undefined);
   }
 
   /**
@@ -1146,6 +1478,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         ? [...history, { role: "assistant", content: reply }]
         : [...history, { role: "user", content: utterance }, { role: "assistant", content: reply }];
       session.recentMessages = turns;
+      if (!opts.synthetic) session.studentLog = appendStudentLog(session.studentLog, utterance);
       await this.memory.save(session);
 
       voiceLog("turn", {
@@ -1420,6 +1753,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     followup?: string;
     dialogueAct?: DialogueAct;
     imageIds?: string[];
+    lessonContext?: string;
     /**
      * True on the plain-question path, where an answer of "I couldn't find
      * this in your chapter" gets swapped for MSG.notInTextbook afterwards.
@@ -1429,14 +1763,15 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     guardNotFound: boolean;
   }): Promise<RagResult> {
     const { session, live, speech, signal, query, followup = "none", dialogueAct, imageIds } = opts;
-    const history: ChatTurn[] = session.summary
-      ? [{ role: "assistant", content: session.summary }, ...session.recentMessages]
-      : session.recentMessages;
+    // The summary travels as conversation_memory, not as a fake first turn: FastAPI keeps
+    // only the newest turns, so a summary prepended to history was always cut off.
+    const history: ChatTurn[] = session.recentMessages;
     const ask = {
       token: session.accessToken,
       query,
       scope: session.scope,
       history,
+      conversationMemory: conversationMemoryFor(session),
       signal,
       tutorState: session.tutorState,
       explainedPoints: session.explainedPoints,
@@ -1452,6 +1787,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       difficulty: session.tutor.difficulty,
       correctStreak: session.tutor.consecutiveCorrect,
       wrongStreak: session.tutor.consecutiveIncorrect,
+      lessonContext:
+        opts.lessonContext ||
+        (session as VoiceSession & { lessonContext?: string }).lessonContext ||
+        undefined,
     };
 
     if (!this.streaming(live)) {
@@ -1640,11 +1979,13 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   ): void {
     if (!this.streaming(live) || !chunk.trim()) return;
     speech.dispatched += 1;
+    // Start Edge TTS immediately so N+1 overlaps emit of N — but join the
+    // queue with Promise.all so a TimeoutError cannot become an unhandled
+    // rejection while still waiting on the previous chunk (Node 20+ aborts).
     const synthP = this.prepareSpeech(chunk, session, live);
-    speech.queue = speech.queue
-      .then(async () => {
+    speech.queue = Promise.all([speech.queue, synthP])
+      .then(async ([, prepared]) => {
         if (speech.failed || !turnStillActive(speech.signal, speech.turnId, live?.turnId)) return;
-        const prepared = await synthP;
         if (!prepared || !live) return;
         if (!turnStillActive(speech.signal, speech.turnId, live.turnId)) return;
         await this.emitPreparedChunk(live, session, prepared, speech.signal, speech.turnId, speech);
@@ -1956,8 +2297,15 @@ export function lessonVocabulary(texts: string[], limit = 18): string[] {
     .map(([w]) => w);
 }
 
+const NUMERIC_PRIMER = "Answer: 2. 4. 8. 10. 100.";
+/** Whisper sometimes reads its prompt back on a near-silent clip. */
+export function isPrimerEcho(text: string): boolean {
+  const digits = (s: string) => (s.match(/\d+/g) || []).join(" ");
+  return digits(text) !== "" && digits(text) === digits(NUMERIC_PRIMER) && !/[a-z]{3,}/i.test(text.replace(/answer/i, ""));
+}
+
 /** Lesson words for Whisper's initial prompt — biases decoding toward the chapter's vocabulary. */
-export function sttPrompt(session: VoiceSession): string {
+export function sttPrompt(session: VoiceSession, opts: { expectNumber?: boolean } = {}): string {
   const parts = [
     ...session.scope.chapterNames,
     session.scope.chapter,
@@ -1971,7 +2319,10 @@ export function sttPrompt(session: VoiceSession): string {
   const asked = lastReply.match(/[^.!?]*\?/g)?.pop()?.trim() || "";
   const vocab = lessonVocabulary([lastReply, ...(session.explainedPoints || [])]).join(", ");
   // Last in the prompt so FastAPI's 300-char cap trims the chapter names first, not the question.
-  return [topic, vocab, asked.slice(-200)].filter(Boolean).join(". ");
+  // Whisper reads the prompt as the text just before the clip; digits there make it
+  // write "2" rather than a sound-alike word ("do", "to") for a lone number.
+  const numeric = opts.expectNumber ? NUMERIC_PRIMER : "";
+  return [topic, vocab, asked.slice(-200), numeric].filter(Boolean).join(". ");
 }
 
 function concat(parts: Int16Array[]): Int16Array {
@@ -1994,4 +2345,17 @@ function splitSentences(text: string): string[] {
 
 function agentModeOff(session: { agentMode?: unknown }): boolean {
   return !session.agentMode;
+}
+
+/** FastAPI ConversationMemory shape: older-turn notes + the student's questions, for the system prompt. */
+export function conversationMemoryFor(session: Pick<VoiceSession, "summary" | "studentLog">):
+  | { conversation_summary: string; student_questions: string[]; turn_count: number }
+  | undefined {
+  const log = session.studentLog || [];
+  if (!session.summary && !log.length) return undefined;
+  return {
+    conversation_summary: session.summary || "",
+    student_questions: log.map((q) => q.slice(0, 120)),
+    turn_count: log.length,
+  };
 }

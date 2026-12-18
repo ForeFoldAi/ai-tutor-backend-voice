@@ -5,8 +5,10 @@ import { ValidationPipe } from "@nestjs/common";
 import { config } from "./config";
 import { validateProductionConfig } from "./common/production-config";
 import { AppModule } from "./app.module";
+import { installCrashGuard } from "./common/crash-guard";
 
 async function bootstrap() {
+  installCrashGuard();
   validateProductionConfig();
   const app = await NestFactory.create(AppModule);
   app.useWebSocketAdapter(new WsAdapter(app));

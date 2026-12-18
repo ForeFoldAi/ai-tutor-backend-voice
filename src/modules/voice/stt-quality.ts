@@ -259,3 +259,95 @@ export function pcmSpeechRms(pcm: Int16Array): number {
   }
   return Math.sqrt(sum / pcm.length);
 }
+
+/**
+ * Whisper's sound-alikes for a number said on its own. Out of context "two" is
+ * acoustically "do / to / too", "four" is "for", "eight" is "ate" — and a bare
+ * number is exactly what a student says to "What is 2 to the power 3?".
+ */
+const NUMBER_HOMOPHONES: Record<string, string> = {
+  do: "2", doo: "2", due: "2", dew: "2", tu: "2", tew: "2", to: "2", too: "2", two: "2",
+  for: "4", fore: "4", four: "4", foe: "4",
+  ate: "8", eight: "8", ait: "8",
+  won: "1", one: "1",
+  tree: "3", three: "3",
+  sicks: "6", six: "6",
+  nein: "9", nine: "9",
+  zero: "0",
+  five: "5", seven: "7", ten: "10",
+};
+/** Words that may sit in a spoken numeric answer without making it a sentence. */
+const ANSWER_GLUE = new Set([
+  "minus", "plus", "times", "into", "by", "divided", "over", "equals", "equal", "is", "it's", "its", "it",
+  "the", "answer", "power", "to", "of", "and", "um", "uh", "hmm", "so", "i", "think", "x", "-", "+", "×", "÷", "=", "^",
+]);
+const DIGIT_TOKEN = /^[-−]?\d+(?:[.,/]\d+)?%?$/;
+
+/**
+ * When the tutor is waiting on a number, turn a transcript made only of numbers,
+ * operators and number sound-alikes into digits: "Do!" → "2", "4 - 2. Do!" → "4 - 2. 2",
+ * "do do do do" → "2". Anything with a real word in it is returned unchanged, so
+ * "Do you mean 10 to the power 2?" is never touched.
+ */
+export function fixNumberHomophones(text: string, expectNumber: boolean): string {
+  const raw = (text || "").trim();
+  if (!expectNumber || !raw) return raw;
+  const tokens = raw.split(/\s+/);
+  const cores = tokens.map((t) => t.replace(/^[^\w−+×÷=^-]+|[^\w%]+$/g, "").toLowerCase());
+  let swapped = false;
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const core = cores[i];
+    if (!core) {
+      out.push(tokens[i]);
+      continue;
+    }
+    if (DIGIT_TOKEN.test(core) || NUMBER_WORDS.has(core) && !NUMBER_HOMOPHONES[core]) {
+      out.push(tokens[i]);
+      continue;
+    }
+    // "10 to the power 2", "equal to 4": "to" is the word there, not the number.
+    const next = cores[i + 1] || "";
+    const prev = cores[i - 1] || "";
+    const wordUse = (core === "to" || core === "too" || core === "for") && (next === "the" || prev === "equal");
+    if (NUMBER_HOMOPHONES[core] && !wordUse) {
+      out.push(tokens[i].replace(new RegExp(core, "i"), NUMBER_HOMOPHONES[core]));
+      swapped = true;
+      continue;
+    }
+    if (ANSWER_GLUE.has(core)) {
+      out.push(tokens[i]);
+      continue;
+    }
+    return raw; // a real word: this is a sentence, leave it alone
+  }
+  if (!swapped) return raw;
+  const joined = out.join(" ");
+  // "Do do do do." is one answer said several times, not 2222.
+  const digits = joined.match(/\d+/g) || [];
+  const onlyRepeats = digits.length > 1 && digits.every((d) => d === digits[0]) &&
+    joined.replace(/\d+|[\s.,!?]/g, "") === "";
+  return onlyRepeats ? (digits[0] ?? joined) : joined;
+}
+
+/** Is the tutor's last line a question whose answer is a number? */
+export function expectsNumericAnswer(lastAssistant: string, subject = "", awaitingAnswer = false): boolean {
+  const asked: string = (lastAssistant || "").match(/[^.!?]*\?/g)?.pop() ?? "";
+  if (!asked) return false;
+  const mathy = /\d|\b(power|times|plus|minus|multipl|divid|square|cube|sum|product|how many|how much|what number|equals?|exponent|base)\b/i.test(asked);
+  if (!mathy) return false;
+  return awaitingAnswer || /math/i.test(subject) || /\b(what is|what's|how many|how much|calculate|find|work out)\b/i.test(asked);
+}
+
+/**
+ * Whisper decodes a very short clip much better with silence around it: a lone
+ * "two" with speech right at the edges is where "do" comes from. Pads clips under
+ * 1.5 s with 250 ms of silence on each side.
+ */
+export function padShortClip(pcm: Int16Array, sampleRate = 16000, maxMs = 1500, padMs = 250): Int16Array {
+  if (pcm.length >= (sampleRate * maxMs) / 1000) return pcm;
+  const pad = Math.floor((sampleRate * padMs) / 1000);
+  const out = new Int16Array(pcm.length + pad * 2);
+  out.set(pcm, pad);
+  return out;
+}

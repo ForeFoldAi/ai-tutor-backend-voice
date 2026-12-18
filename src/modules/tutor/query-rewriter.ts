@@ -121,6 +121,12 @@ export function followupIntent(q: string): "simplify" | "example" | "quiz" | "no
 const RECALL_VERB =
   /\b(ask(?:ed)?|say|said|tell|told|talk(?:ed|ing)?|discuss(?:ed|ing)?|mention(?:ed)?|cover(?:ed)?)\b/i;
 const RECALL_REF = /\b(before|earlier|previous(?:ly)?|last|just now|so far|again)\b/i;
+/**
+ * "first / at the start" only count with a past-tense conversation verb: "what was the
+ * first question I asked" is recall, "can you tell me the first step" is a lesson ask.
+ */
+const RECALL_FIRST =
+  /\b(first|earliest|beginning|start(?:ed)?|initially|originally)\b.*\b(i|we|you)\s+(?:just\s+)?(asked|said|told|mentioned|discussed|talked)\b|\b(i|we|you)\s+(asked|said|told|mentioned|discussed|talked)\b.*\b(first|earliest|beginning|start(?:ed)?|initially|originally)\b/i;
 const RECALL_WHO = /\b(i|we|you|my|our)\b/i;
 /** Explicit meta forms that omit a classic recall verb ("ask/said/…"). */
 const RECALL_META =
@@ -139,10 +145,20 @@ const RECALL_META =
  * to retrieval; a false positive would hijack a textbook question like
  * "What did Tenali Rama say?".
  */
+/**
+ * The student probing the tutor's memory of this chat ("do you remember what I asked?",
+ * "you don't have access to our previous conversation"). Must name the conversation
+ * or something said in it, so "Do you remember the formula?" stays a chapter question.
+ */
+const RECALL_MEMORY =
+  /\b(remember|recall|forg[eo]t|memory|access to|record of)\b.*\b(conversation|chat|discussion|session|what (?:i|we|you) (?:asked|said|told|discussed|talked)|my (?:first |last |previous )?questions?|(?:i|we) (?:asked|said|discussed|talked))\b/i;
+
 export function isRecallQuestion(q: string): boolean {
   const s = q.trim();
   if (!s) return false;
   if (/^(repeat|say that again)\b/i.test(s)) return true;
   if (RECALL_META.test(s)) return true;
+  if (RECALL_MEMORY.test(s)) return true;
+  if (RECALL_FIRST.test(s)) return true;
   return RECALL_VERB.test(s) && RECALL_REF.test(s) && RECALL_WHO.test(s);
 }
