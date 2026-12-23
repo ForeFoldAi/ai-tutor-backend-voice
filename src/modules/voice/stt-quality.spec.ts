@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   isLikelyEcho,
   isLowConfidenceShort,
+  loudestRms,
   isNumericAnswer,
   isShortQuestionEcho,
   isMeaningfulTranscript,
@@ -56,6 +57,13 @@ describe("meaningful transcript", () => {
   it("keeps everyday sentences untouched", () => {
     assert.equal(isMeaningfulTranscript("My family is joint family."), true);
     assert.equal(postprocessTranscript("My family is joint family."), "My family is joint family.");
+  });
+  it("hears a soft word surrounded by silence", () => {
+    const pcm = new Int16Array(16000);
+    pcm.fill(400, 6000, 10000);
+    assert.ok(pcmSpeechRms(pcm) < 0.008);
+    assert.ok(loudestRms(pcm) >= 0.008);
+    assert.ok(loudestRms(new Int16Array(16000).fill(100)) < 0.008);
   });
   it("trims the vad hang so soft speech passes the loudness gate", () => {
     const speech = new Int16Array(9600).fill(400); // 0.6 s, rms ~0.012
@@ -128,6 +136,18 @@ describe("bare numeric answers", () => {
     }
     assert.equal(isNumericAnswer("Thank you."), false);
   });
+  it("keeps one-word answers of two or three letters", () => {
+    for (const t of ["Red.", "Ice", "sun", "Cow.", "Air", "ox"]) assert.equal(isMeaningfulTranscript(t), true, t);
+    for (const t of ["Um.", "uh", "Oh.", "Mm", "the", "K.", "hm"]) assert.equal(isMeaningfulTranscript(t), false, t);
+    assert.equal(isMeaningfulTranscript("You."), false);
+    assert.equal(isMeaningfulTranscript("You.", { awaitingAnswer: true }), true);
+  });
+  it("is less strict with a one-word answer than with a stray short line", () => {
+    assert.equal(isLowConfidenceShort("Convex.", -0.9, -0.75, { awaitingAnswer: true }), false);
+    assert.equal(isLowConfidenceShort("Convex.", -0.9, -0.75), true);
+    assert.equal(isLowConfidenceShort("Convex.", -1.1, -0.75, { awaitingAnswer: true }), true);
+    assert.equal(isLowConfidenceShort("Bye.", -0.9, -0.75, { awaitingAnswer: true }), true);
+  });
   it("does not drop an unsure number when the tutor is waiting for an answer", () => {
     assert.equal(isLowConfidenceShort("Six.", -1.0, -0.75, { awaitingAnswer: true }), false);
     assert.equal(isLowConfidenceShort("Six.", -1.0, -0.75), true);
@@ -174,5 +194,20 @@ describe("number sound-alikes while a numeric answer is expected", () => {
   it("pads only short clips", () => {
     assert.equal(padShortClip(new Int16Array(8000)).length, 8000 + 8000);
     assert.equal(padShortClip(new Int16Array(32000)).length, 32000);
+  });
+});
+
+describe("Whisper prompt leak (live voice test 2026-12-21)", () => {
+  it("drops the tutor's last question written back before the student's words", async () => {
+    const { stripPromptLeak } = await import("./stt-quality");
+    const last = "Dentists also use them. Which use sounds most interesting to you?";
+    assert.equal(
+      stripPromptLeak("Which use sounds most interesting to you? Tell me about the uses of concave mirrors.", last),
+      "Tell me about the uses of concave mirrors.",
+    );
+    assert.equal(stripPromptLeak("Tell me about the uses of concave mirrors.", last), "Tell me about the uses of concave mirrors.");
+    // The whole transcript being the question is left to the echo check.
+    assert.equal(stripPromptLeak("Which use sounds most interesting to you?", last), "Which use sounds most interesting to you?");
+    assert.equal(stripPromptLeak("Which one is it?", "So, why?"), "Which one is it?");
   });
 });

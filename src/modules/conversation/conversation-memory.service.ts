@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy } from "@nestjs/common";
-import type { LessonState } from "../tutor/topic-lesson";
+import type { LessonPlace, LessonState } from "../tutor/topic-lesson";
 import type { ReplyMode } from "../tutor/reply-mode";
 import { createRedisClient } from "../../common/redis-client";
 import { config } from "../../config";
@@ -46,6 +46,10 @@ export type VoiceSession = {
   speechRateOffset?: number;
   /** Topic being taught step by step from its lesson plan (topic-lesson.ts). */
   lesson?: LessonState & { paused?: boolean };
+  /** Topic the student picked whose lesson is still being built; picked up again after a reconnect. */
+  pendingLesson?: { topicIndex: number; topicTitle: string };
+  /** Where the student stopped in this chapter in an earlier call or chat; dropped once used. */
+  lessonPlace?: LessonPlace;
   /**
    * The student's Normal reply / Topic lesson toggle. "normal" never teaches a lesson;
    * "lesson" teaches the topic any question is about. Unset = guess from the wording.

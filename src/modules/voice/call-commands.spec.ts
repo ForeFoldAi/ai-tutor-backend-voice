@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { callCommand } from "./call-commands";
+import { callCommand, stripTrailingStop } from "./call-commands";
 
 describe("call commands", () => {
   it("changes speaking speed", () => {
@@ -18,5 +18,24 @@ describe("call commands", () => {
     assert.equal(callCommand("repeat step 2"), null);
     assert.equal(callCommand("why does the speed of light slow down in glass"), null);
     assert.equal(callCommand("explain it again more simply"), null);
+  });
+});
+
+describe("stop commands (live voice test 2026-12-21)", () => {
+  it("stops on a short halt, alone or doubled", () => {
+    for (const t of ["Stop.", "Wait.", "Hold on.", "Stop, please.", "Okay stop", "wait wait", "one second", "No, stop.", "hang on"]) {
+      assert.equal(callCommand(t)?.kind, "stop", t);
+    }
+  });
+  it("leaves questions that start or end with those words alone", () => {
+    for (const t of ["Wait, what is focal length?", "What makes a bus stop?", "Hold on, what is a cube number?", "stop the car at a red light"]) {
+      assert.equal(callCommand(t), null, t);
+    }
+  });
+  it("drops a stop merged onto the end of a question", () => {
+    assert.equal(stripTrailingStop("Is the focal length of a plane mirror, stop."), "Is the focal length of a plane mirror?");
+    assert.equal(stripTrailingStop("Tell me about lenses. Wait."), "Tell me about lenses.");
+    assert.equal(stripTrailingStop("What makes a bus stop?"), "What makes a bus stop?");
+    assert.equal(stripTrailingStop("OK, stop."), "OK, stop.");
   });
 });

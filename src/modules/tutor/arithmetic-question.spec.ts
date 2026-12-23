@@ -57,3 +57,11 @@ test("never reads part of a bigger expression as a plain sum", () => {
   assert.equal(arithmeticAnswer("What is √4 + 5?"), "");
   assert.equal(arithmeticAnswer("What is 50% + 10?"), "");
 });
+
+test("a number read back from the question is not a wrong numeric claim (live voice test 2026-12-21)", () => {
+  const q = "Why does locker 6 end up closed?";
+  assert.equal(gradeNumeric("It has 4 factors (even number)", "Because 6 has an even number of factors.", q), null);
+  assert.equal(gradeNumeric("It has 4 factors (even number)", "It has 4 factors.", q), "CORRECT");
+  assert.equal(gradeNumeric("It has 4 factors (even number)", "It has 3 factors.", q), "INCORRECT");
+  assert.equal(gradeNumeric("6", "3", "What is 3 + 3?"), "INCORRECT");
+});

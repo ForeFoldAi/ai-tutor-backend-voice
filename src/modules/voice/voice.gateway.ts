@@ -1,3 +1,4 @@
+import { parseLessonPlace } from "../tutor/topic-lesson";
 import { Logger } from "@nestjs/common";
 import {
   OnGatewayConnection,
@@ -220,6 +221,7 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
       agentMode,
       conversationHistory: history,
       replyMode: normalizeReplyMode(msg.replyMode ?? msg.reply_mode),
+      lessonPlace: parseLessonPlace(msg.lessonPlace),
     });
     // A second session_start on the same socket must not leave the first call's live state behind.
     if (client.sessionId && client.sessionId !== session.id) {
