@@ -1,8 +1,10 @@
 import { gradeExact } from "./exact-answer";
+import { gradeOpenAsk, isOpenAsk } from "./open-ask";
 import { diagnoseMistake } from "./mistake-diagnosis";
 import { Injectable } from "@nestjs/common";
 import { AnswerGrade, QuizItem } from "./interfaces";
 import { LlmClient } from "../llm/llm.client";
+import { endsWithQuestion } from "./topic-lesson";
 import { quizScore, spokenScore } from "./tutor-orchestrator.service";
 import type { QuizGrade, QuizOutcome } from "./tutor-orchestrator.service";
 
@@ -111,6 +113,8 @@ export function numbersIn(text: string): number[] {
  * null → not a numeric question; let the LLM judge.
  */
 export function gradeNumeric(expected: string, student: string, question = ""): AnswerGrade | null {
+  // "Write one expression using 1, 2, 3, 4": the saved answer is one of many, so its value proves nothing.
+  if (isOpenAsk(question)) return gradeOpenAsk(question, student);
   // Fractions, decimals, "x = 4", algebra: compared exactly, never left to the LLM.
   if (!/^\s*\d+\s*$/.test(expected.replace(/\*\*/g, ""))) {
     const exact = gradeExact(expected, student);
@@ -147,6 +151,12 @@ export function gradeNumeric(expected: string, student: string, question = ""): 
       if (same(b ** claim, e[0])) return "PARTIALLY_CORRECT";
     }
   }
+  // "Why does locker 6 end up closed?" → "Because 6 has an even number of factors": every number
+  // said is the question read back, so there is no numeric claim to mark wrong. Let the LLM judge
+  // the words (live voice test 2026-12-21 marked this INCORRECT against "It has 4 factors").
+  // A bare-number answer ("3 + 3?" → "3") is still plainly wrong.
+  const proseExpected = !/^\s*-?[\d.,/]+\s*$/.test(expected.replace(/\*\*/g, ""));
+  if (proseExpected && said.every((n) => operands.some((o) => same(n, o)))) return null;
   return "INCORRECT";
 }
 
@@ -197,6 +207,7 @@ export class AnswerEvaluatorService {
               (opts.spokenCheck
                 ? " This is a quick spoken check right after a lesson: the reply is CORRECT when it states the key idea of the expected answer, even in a few simple words; do not require every detail or the exact terms."
                 : "") +
+              (isOpenAsk(question) ? " The expected answer is only one example: any reply that fits the question is CORRECT." : "") +
               ' If no expected answer is given, judge from the question itself. JSON only: {"grade":"..."}',
           },
           {
@@ -216,8 +227,9 @@ export class AnswerEvaluatorService {
    * Which of the expected points a spoken explanation or test answer covers (any wording).
    * Used for the topic explain-back and exam questions, where one answer has several points.
    */
-  async gradePoints(question: string, points: string[], student: string): Promise<{ covered: number[]; missed: string[] }> {
-    if (!points.length) return { covered: [], missed: [] };
+  async gradePoints(question: string, points: string[], student: string): Promise<{ covered: number[]; missed: string[]; notAnswer: boolean }> {
+    if (!points.length) return { covered: [], missed: [], notAnswer: false };
+    let attempt = true;
     const byOverlap = (): number[] => points.flatMap((p, i) => (pointCovered(p, student) ? [i] : []));
     let covered: number[];
     try {
@@ -228,7 +240,9 @@ export class AnswerEvaluatorService {
             content:
               "A school student answered aloud (speech-to-text, so ignore spelling and grammar). For each numbered point, " +
               "decide if the student's answer states that idea, in any words. Be fair but do not give credit for a point the answer does not contain. " +
-              'JSON only: {"covered":[numbers of the points the answer contains]}',
+              "Set attempt to false only when the student is not trying to answer: they ask something, talk about the conversation, clarify " +
+              "their own words, complain or make a request. Any try at answering, however wrong or short, is attempt true. " +
+              'JSON only: {"attempt":true or false,"covered":[numbers of the points the answer contains]}',
           },
           {
             role: "user",
@@ -239,14 +253,21 @@ export class AnswerEvaluatorService {
         200,
       );
       const m = raw.replace(/<think>[\s\S]*?<\/think>/g, "").match(/\{[^{}]*"covered"[^{}]*\}/);
-      const list = m ? (JSON.parse(m[0]).covered as unknown[]) : null;
+      const parsed = m ? (JSON.parse(m[0]) as { attempt?: unknown; covered?: unknown }) : null;
+      attempt = parsed?.attempt !== false;
+      const list = parsed?.covered;
       covered = Array.isArray(list)
         ? [...new Set(list.map((n) => Number(n) - 1).filter((n) => Number.isInteger(n) && n >= 0 && n < points.length))]
         : byOverlap();
     } catch {
       covered = byOverlap();
     }
-    return { covered, missed: points.filter((_, i) => !covered.includes(i)) };
+    return {
+      covered,
+      missed: points.filter((_, i) => !covered.includes(i)),
+      // A right point always counts; otherwise a question or remark must not cost a try or marks.
+      notAnswer: !covered.length && (!attempt || endsWithQuestion(student)),
+    };
   }
 
   /** Grade one utterance against every open item — the student may answer one, some, or all. */

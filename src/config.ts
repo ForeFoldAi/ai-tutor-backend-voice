@@ -75,8 +75,8 @@ export const config = {
   sttMinUtteranceMs: envInt("STT_MIN_UTTERANCE_MS", 350),
   /** Min RMS on captured PCM — rejects silence/noise Whisper labels as (laughing). */
   sttMinSpeechRms: Number(env("STT_MIN_SPEECH_RMS", "0.008")) || 0.008,
-  /** Min voiced audio (VAD frames, hang excluded) — a short "six" clears it, a click or breath doesn't. */
-  sttMinVoicedMs: envInt("STT_MIN_VOICED_MS", 180),
+  /** Min voiced audio (VAD frames, hang excluded) — a short "six" clears it, a click or breath doesn't. Same bar as the client barge-in. */
+  sttMinVoicedMs: envInt("STT_MIN_VOICED_MS", 128),
   /**
    * Mean Whisper avg_logprob below which a short (<= 3 word) transcript is dropped.
    * Noise hallucinations ("Thank you.", "I'm not sure.") decode with low confidence.

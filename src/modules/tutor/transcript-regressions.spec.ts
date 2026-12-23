@@ -121,3 +121,14 @@ describe("standing short-answer preference", () => {
     assert.equal(asksForShortAnswers("tell me about Akbar"), false);
   });
 });
+
+describe("example intent (live voice test 2026-12-21)", () => {
+  it("a title with the word 'example' is a question, not a request for one", async () => {
+    const { followupIntent } = await import("./query-rewriter");
+    assert.equal(followupIntent("Who is the main character in a concrete example."), "normal");
+    assert.equal(followupIntent("Tell me about A Concrete Example."), "normal");
+    assert.equal(followupIntent("Can you give an example?"), "example");
+    assert.equal(followupIntent("examples of convex mirrors"), "example");
+    assert.equal(followupIntent("For example?"), "example");
+  });
+});

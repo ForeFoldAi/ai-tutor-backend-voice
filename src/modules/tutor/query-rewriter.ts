@@ -3,7 +3,12 @@ import type { ChatTurn } from "./interfaces";
 const FOLLOWUP = /^(why|how|what about|and|who)\b/i;
 const DEIXIS = /\b(it|they|them|this|that|those|these)\b/i;
 const SIMPLIFY = /\b(simpler|simply|easier|too hard|don'?t understand|explain that)\b/i;
-const EXAMPLE = /\b(example|for instance)\b/i;
+/**
+ * Asking FOR an example, not any sentence with the word in it: "Who is the main character in
+ * A Concrete Example?" (an English poem) was answered as "give me an example" (live test 2026-12-21).
+ */
+const EXAMPLE =
+  /\b(?:give|show|tell|share|need|want|use|using|with|another|more|some|any)\s+(?:me\s+|us\s+)?(?:an?\s+|some\s+|another\s+|more\s+|one\s+more\s+)?(?:(?:real[\s-]?life|daily[\s-]?life|everyday|simple|easy|good|small|quick|different)\s+)?examples?\b|\b(?:an|one)\s+examples?\s*(?:please)?[?.!]*$|^\s*(?:for\s+)?(?:example|instance)s?\s*(?:please)?[?.!]*$|\bexamples?\s+(?:of|please|for)\b|\bfor\s+instance\b|\bexplain\s+with\s+(?:an?\s+)?examples?\b/i;
 const ASK_ME =
   /\b(?:ask me|quiz(?:\s+me)?|test me|take a test|give me a test|tricky questions?|(?:frame|make|create|give|set|ask)\s+(?:me\s+)?(?:some|a few|\d+)?\s*(?:simple|easy|tricky|tough|hard|quick|short\s+)*(?:questions?|puzzles?|riddles?)|(?:frame|make|create)\s+some)\b/i;
 
@@ -153,6 +158,9 @@ const RECALL_META =
 const RECALL_MEMORY =
   /\b(remember|recall|forg[eo]t|memory|access to|record of)\b.*\b(conversation|chat|discussion|session|what (?:i|we|you) (?:asked|said|told|discussed|talked)|my (?:first |last |previous )?questions?|(?:i|we) (?:asked|said|discussed|talked))\b/i;
 
+/** "Before that, can we say Rakesh every time?" asks how to word an answer, not what was said. */
+const WORDING_ASK = /\b(?:can|could|should|may|shall|must)\s+(?:i|we)\s+(?:also\s+|just\s+|always\s+)?(?:say|mention|tell|talk)\b/i;
+
 export function isRecallQuestion(q: string): boolean {
   const s = q.trim();
   if (!s) return false;
@@ -160,5 +168,6 @@ export function isRecallQuestion(q: string): boolean {
   if (RECALL_META.test(s)) return true;
   if (RECALL_MEMORY.test(s)) return true;
   if (RECALL_FIRST.test(s)) return true;
+  if (WORDING_ASK.test(s)) return false;
   return RECALL_VERB.test(s) && RECALL_REF.test(s) && RECALL_WHO.test(s);
 }

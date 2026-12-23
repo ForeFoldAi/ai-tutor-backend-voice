@@ -16,6 +16,7 @@
  * and the common confusion, then the lesson moves on. A side question is answered normally
  * and the lesson question is asked again.
  */
+import { gradeOpenAsk, isOpenAsk } from "./open-ask";
 import { RagRelatedImage } from "./interfaces";
 
 export type LessonCheck = {
@@ -56,6 +57,8 @@ export type LessonGoal = {
   checklist_ids: string[];
   mastery: "say" | "use" | "catch" | string;
 };
+/** A worked problem laid out by the server; every sum in it was checked. */
+export type WorkedProblem = { given: string[]; find: string; steps: string[]; answer: string };
 export type LessonStep = {
   title: string;
   pages: number[];
@@ -71,6 +74,7 @@ export type LessonStep = {
   move?: LessonMove;
   interactive?: LessonInteractive;
   scene?: LessonSceneData;
+  worked?: WorkedProblem;
   goal_id?: string;
   checklist_ids?: string[];
 };
@@ -119,6 +123,8 @@ export type LessonState = {
    * While true, stepSpeech only asks — it does not dump the explanation.
    */
   askFirstPending?: boolean;
+  /** "Yes" / "No" already given to the first half of this question; only its "Why?" is still open. */
+  said?: { question: string; word: "yes" | "no" };
 };
 
 /** Card for the screen: where the student is in the topic and what to write in notes. */
@@ -223,7 +229,7 @@ export function lessonCommand(utterance: string): LessonCommand | null {
   if (
     /^(?:(?:please|sorry|can you|could you)\s+)*(?:repeat(?: (?:it|that|this|the question))?|say (?:that|it) again|again|once more|explain again|explain (?:it|that|this) again|one more time)(?: please)?$/.test(
       t,
-    ) || isLost(t)
+    ) || THIS_STEP.test(t) || isLost(t)
   )
     return "repeat";
   if (/^(?:(?:please|can you|could you)\s+)*(?:give (?:me )?(?:an? |one )?(?:more )?examples?|another example|example(?: please)?|show (?:me )?an example)(?: please)?$/.test(t))
@@ -233,15 +239,36 @@ export function lessonCommand(utterance: string): LessonCommand | null {
   return null;
 }
 
-/** "go to step 3" / "jump to part 2" / "start step 5" → 0-based step index. */
+const POLITE = "(?:(?:please|sorry|ok|okay|so|sir|madam|can you|could you|will you|would you|i want you to)\\s+)*";
+const STEP_VERB =
+  "(?:go(?: back)? to|go over|jump to|skip to|start(?: at)?|open|(?:re ?)?explain|repeat|teach|tell|say|read|show)(?:\\s+(?:me|us|about|again))*";
+const STEP_NUMBER = `(\\d{1,2}|${NUMBER_WORDS})`;
+const ONCE_MORE = "(?:\\s+(?:again|once more|once again|one more time|properly|clearly|please))*";
+const STEP_REF = `(?:the\\s+)?(?:(?:step|part|section)\\s+(?:no\\s+|number\\s+)?${STEP_NUMBER}|${STEP_NUMBER}\\s+(?:step|part))`;
+/** "go to step 3", "can you explain me the step one", "repeat the first step again" */
+const NAMED_STEP = new RegExp(`^${POLITE}${STEP_VERB}\\s+${STEP_REF}${ONCE_MORE}$`);
+/** "step one again" */
+const NAMED_STEP_AGAIN = new RegExp(`^${POLITE}${STEP_REF}\\s+(?:again|once more|once again)(?:\\s+please)?$`);
+/** "repeat the step", "explain this step one more time" */
+const THIS_STEP = new RegExp(`^${POLITE}${STEP_VERB}\\s+(?:the\\s+|this\\s+|that\\s+)?(?:same\\s+)?(?:step|part)${ONCE_MORE}$`);
+
+function stepWords(utterance: string): string {
+  return (utterance || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/** "go to step 3" / "jump to part 2" / "explain me the step one" → 0-based step index. */
 export function parseJumpStep(utterance: string): number | null {
-  const t = (utterance || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
-  const m = t.match(
-    /^(?:(?:please|ok|okay|can you|could you)\s+)*(?:go to|jump to|skip to|start(?: at)?|open)\s+(?:step|part|section)\s*(\d{1,2})(?:\s+please)?$/,
-  );
-  if (!m) return null;
-  const n = Number(m[1]);
+  const t = stepWords(utterance);
+  const m = t.match(NAMED_STEP) ?? t.match(NAMED_STEP_AGAIN);
+  const word = m?.[1] ?? m?.[2];
+  if (!word) return null;
+  const n = /^\d+$/.test(word) ? Number(word) : PICK_WORDS[word] ?? 0;
   return n >= 1 && n <= 20 ? n - 1 : null;
+}
+
+/** "explain part 2" while a lesson runs is that step of it, not topic 2 of the chapter. */
+export function isStepRequest(utterance: string): boolean {
+  return parseJumpStep(utterance) != null && !/\bsection\b/i.test(utterance);
 }
 
 /** "I didn't get what you said" / "pardon?" / "come again": the student did not follow the last turn. */
@@ -482,7 +509,8 @@ export function lessonIntro(s: LessonState): string {
 export function roadmapSpeech(s: LessonState): string {
   const lines = s.plan.steps.map((st, i) => `${i + 1}. ${st.title}`);
   if (isText(s)) return `**Teaching steps (say "list steps" anytime):**\n${lines.map((l) => `- ${l}`).join("\n")}`;
-  return `Here are the teaching steps: ${lines.join(". ")}.`;
+  // "What is a Square Number?" must not read "Number?." on screen.
+  return `Here are the teaching steps: ${lines.map((l) => (/[.?!]$/.test(l) ? l : `${l}.`)).join(" ")}`;
 }
 
 export function listStepsOutcome(s: LessonState): LessonOutcome {
@@ -503,11 +531,43 @@ export function jumpToStep(s: LessonState, stepIndex: number, lead = "Okay, jump
       showFigures: false,
     };
   }
+  if (stepIndex === s.step && s.phase === "check") {
+    // The step being taught, asked for again: teach it again, keep the score and tries.
+    const same: LessonState = { ...s, askFirstPending: false };
+    return { state: same, say: join(same, [`Sure, let's go over step ${stepIndex + 1} again.`, stepSpeech(same)]), showFigures: true };
+  }
+  if (stepIndex < s.step && s.phase !== "hook") lead = `Sure, let's go back to step ${stepIndex + 1}.`;
   const next = withAskFirstFlag({ ...s, step: stepIndex, phase: "check", attempts: 0, askFirstPending: false });
   return { state: next, say: join(next, [lead, stepSpeech(next)]), showFigures: true };
 }
 
+/** Practice test so far, for a side question about it. The open question's answer is not given away. */
+function testContext(s: LessonState): string {
+  if (s.phase !== "exam") return "";
+  const qs = examQuestions(s);
+  const done = qs.slice(0, s.exam).map((q, i) => `Question ${i + 1}: ${q.question} Model answer: ${q.answer_points.join(" ")}`);
+  return [
+    "PRACTICE TEST IN PROGRESS.",
+    ...done,
+    qs[s.exam] ? `Now open, question ${s.exam + 1}: ${qs[s.exam].question} (do not reveal its answer)` : "",
+    "If the student asks how to word or write an answer (for example using he/she instead of repeating a name), answer that directly in one or two sentences as a writing tip.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /** Context string for side-question chat so RAG stays on this topic's plan. */
+/** Questions of the steps already taught: the student may come back to one ("my answer for the expression…"). */
+function earlierChecks(s: LessonState): string {
+  const done = s.plan.steps.slice(0, s.step).filter((st) => st.check?.question);
+  if (!done.length) return "";
+  return [
+    "EARLIER QUESTIONS (with one right answer each; other right answers are possible):",
+    ...done.map((st, i) => `Step ${i + 1}: ${st.check.question} Answer: ${st.check.answer}`),
+    "If the student gives an answer to one of these, say first whether it is right, and why, in one or two sentences.",
+  ].join("\n");
+}
+
 export function lessonContextForChat(s: LessonState): string {
   const steps = s.plan.steps.map((st, i) => `${i + 1}. ${st.title}`).join("\n");
   const cur = s.plan.steps[s.step]?.title || "";
@@ -522,6 +582,8 @@ export function lessonContextForChat(s: LessonState): string {
     `TEACHING STEPS:\n${steps}`,
     cur ? `CURRENT STEP: ${s.step + 1}. ${cur}` : "",
     terms ? `HARD TERMS: ${terms}` : "",
+    earlierChecks(s),
+    testContext(s),
     "These teaching steps are the lesson plan (not separate textbook chapter sections). Do not say the chapter has no steps.",
   ]
     .filter(Boolean)
@@ -536,9 +598,13 @@ export function currentScene(s: LessonState): LessonSceneData | undefined {
 }
 
 /** Wrap a step picture as a math panel, so the same lab dock shows it in text and voice. */
-export function sceneMathLesson(scene: LessonSceneData, classLevel = ""): Record<string, unknown> {
+export function sceneMathLesson(scene: LessonSceneData, classLevel = "", stepTitle = ""): Record<string, unknown> {
+  // Named after the step the student is on ("The Locker Puzzle"), not the template ("Step by step"),
+  // with a plain how-to line instead of "Explore this idea hands-on." (live test 2026-12-21).
+  const generic = !scene.title || /^(step by step|lesson visual|picture)$/i.test(scene.title.trim());
   return {
-    conceptName: scene.title || "Lesson visual",
+    conceptName: (generic && stepTitle.trim()) || scene.title || stepTitle.trim() || "Lesson visual",
+    learningObjective: "Press Play to watch it step by step, or tap Next to go at your own pace.",
     classLevel,
     visualization: {
       visualizationType: "lesson-scene",
@@ -835,7 +901,10 @@ export function stepSpeech(s: LessonState): string {
       );
     }
   }
-  if (frame.careful && step.misconception) parts.push(step.misconception);
+  // Spoken label, so the warning is heard as one and the transcript can show it as its own section.
+  if (frame.careful && step.misconception) {
+    parts.push(/^(careful|be careful|watch out)\b/i.test(step.misconception) ? step.misconception : `Careful: ${step.misconception}`);
+  }
   parts.push(turnLine(s, frame.turn, turnQ));
   return parts.join(" ");
 }
@@ -848,6 +917,41 @@ function firstUseTerms(step: LessonStep, already: string[]): { term: string; mea
     seen.add(k);
     return true;
   });
+}
+
+function workedOf(step: LessonStep): WorkedProblem | null {
+  const w = step.worked;
+  return w && Array.isArray(w.steps) && w.steps.length > 1 ? w : null;
+}
+
+/** "Let's solve it step by step. Given: m = 4, q = -9. Find: … Step 1: … Answer: …" */
+function workedSpeech(step: LessonStep): string {
+  const w = workedOf(step);
+  if (!w) return "";
+  return [
+    "Let's solve it step by step.",
+    w.given?.length ? `Given: ${w.given.map(bare).join(", ")}.` : "",
+    w.find ? `Find: ${bare(w.find)}.` : "",
+    ...w.steps.map((x, i) => `Step ${i + 1}: ${bare(x)}.`),
+    w.answer ? `Answer: ${bare(w.answer)}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function workedText(step: LessonStep): string {
+  const w = workedOf(step);
+  if (!w) return "";
+  const lines = [
+    w.given?.length ? `**Given:** ${w.given.map(bare).join(", ")}` : "",
+    w.find ? `**Find:** ${bare(w.find)}` : "",
+    ...w.steps.map((x, i) => `**Step ${i + 1}:** ${bare(x)}`),
+    w.answer ? `**Answer:** ${bare(w.answer)}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  // Heading on top of its first line: the chat renderer drops one that stands alone.
+  return `**Let's solve it step by step**\n${lines}`;
 }
 
 function moveSpeechText(step: LessonStep, move: LessonMove, figs: string[]): string {
@@ -863,7 +967,7 @@ function moveSpeechText(step: LessonStep, move: LessonMove, figs: string[]): str
       return `${step.explain}\n\n**Side by side:** ${step.example}`;
     }
     case "worked_example":
-      return step.example ? `${step.explain}\n\n**Work through this:** ${step.example}` : step.explain;
+      return step.example ? `${step.explain}\n\n${workedText(step) || `**Work through this:** ${step.example}`}` : step.explain;
     case "lab":
     case "visual":
       // Panel cue is separate; don't stack another "we'll use the lab" line.
@@ -890,7 +994,7 @@ function moveSpeechVoice(step: LessonStep, move: LessonMove, figs: string[]): st
     case "visual":
       return step.explain;
     case "worked_example":
-      return step.example ? `${step.explain} Work through this: ${step.example}` : step.explain;
+      return step.example ? `${step.explain} ${workedSpeech(step) || `Work through this: ${step.example}`}` : step.explain;
     case "case_compare":
       return step.example ? `${step.explain} Side by side: ${step.example}` : step.explain;
     case "sort":
@@ -907,7 +1011,7 @@ export function bare(s: string): string {
 
 function lowerFirst(s: string): string {
   // "A cut on your skin" -> "a cut…"; any other capital is likely a name ("Kanchipuram", "India") and stays.
-  if (/^(?:A|An|The|This|That|These|Those|It|In|On|At|When|If|Some|Many|Most|People|We|You|How|Why|What)\b/.test(s))
+  if (/^(?:A|An|The|This|That|These|Those|It|In|On|At|When|If|Some|Many|Most|People|We|You|How|Why|What|Which|Who|Where|Is|Are|Can|Do|Does|Write|Find|Give|Name|Explain|Take|Look|Guess|Try|Think|Pick|List|Calculate|Solve|Compare|Describe|Tell|Say|Use|Draw|Count)\b/.test(s))
     return s[0].toLowerCase() + s.slice(1);
   return s;
 }
@@ -1013,6 +1117,20 @@ export function afterAskFirst(s: LessonState, lead = "Okay, let's find out."): L
   return { state: next, say: join(next, [lead, stepSpeech(next)]), showFigures: true };
 }
 
+/**
+ * The think-first answer was already right: credit it, keep the step's notes, and move on.
+ * Teaching the step and then asking the identical question again told a student who said
+ * "Leaves." to "foliage?" they had not answered (live voice test 2026-12-21).
+ */
+export function afterAskFirstCorrect(s: LessonState): LessonOutcome {
+  const step = s.plan.steps[s.step];
+  const expected = bare(activeCheck(s).answer);
+  const credited: LessonState = { ...s, askFirstPending: false, asked: s.asked + 1, correct: s.correct + 1 };
+  const notes = step ? notesLine(s, "full", step.key_points || []) : "";
+  const lead = [`Yes, that's right${expected ? `: ${expected}` : ""}.`, notes].filter(Boolean).join(" ");
+  return advance(credited, lead);
+}
+
 /** The student did not follow the opening question: ask it again, and say a guess is fine. */
 export function hookAgain(s: LessonState): LessonOutcome {
   const skip = isText(s) ? "type **skip**" : 'say "skip"';
@@ -1055,7 +1173,8 @@ export function afterCheck(
     return {
       state: next,
       say: join(s, [
-        "Not quite. Let me explain it another way.",
+        // No answer given = the student said they don't know: nothing to call wrong.
+        answer === undefined ? "No problem. Let me explain it another way." : "Not quite. Let me explain it another way.",
         reteach,
         easier
           ? label(s, "Let's try an easier one:", "Let's try an easier one:", activeCheck(next).question)
@@ -1259,11 +1378,15 @@ export function finish(s: LessonState, lead = ""): LessonOutcome {
   return { state: done, say: `${lead}${revise}${summary} ${notes}${next}`.trim(), showFigures: false, completed: true };
 }
 
+/** A textbook exercise listed as a checklist item ("Arrange 10 events ..."): not a fact to revise. */
+const EXERCISE = /^(?:arrange|match|fill in|complete the|tick|underline|rewrite|discuss|meanings? of)\b/i;
+const noStop = (t: string) => t.trim().replace(/[.\s]+$/, "");
+
 /** Revision card: hard terms + checklist facts for topper notes. */
 export function notesExportSpeech(s: LessonState): string {
   const terms = (s.plan.hard_terms || []).slice(0, 8);
   const facts = (s.plan.content_checklist || [])
-    .filter((c) => c.required !== false)
+    .filter((c) => c.required !== false && !EXERCISE.test(c.text))
     .slice(0, 8)
     .map((c) => c.text);
   if (!terms.length && !facts.length) return "";
@@ -1273,9 +1396,181 @@ export function notesExportSpeech(s: LessonState): string {
       facts.length ? `### Notes export — must-know facts${points(s, facts)}` : "",
     ]);
   }
-  const t = terms.length ? ` Hard words: ${terms.map((x) => `${x.term} means ${x.meaning}`).join(". ")}.` : "";
-  const f = facts.length ? ` Must-know facts: ${facts.join(". ")}.` : "";
+  const t = terms.length ? ` Hard words: ${terms.map((x) => `${x.term} means ${noStop(x.meaning)}`).join(". ")}.` : "";
+  const f = facts.length ? ` Must-know facts: ${facts.map(noStop).join(". ")}.` : "";
   return `${t}${f}`.trim();
+}
+
+/** "Just guess!" after a question belongs to that question. */
+const NUDGE = /^(?:just (?:guess|try)|(?:take|have) a guess|give it a (?:try|go)|try it|go on|go ahead)[.!\s]*$/i;
+
+/**
+ * Splits off a question the chat asks at the end of a side answer ("... Ready to try one word?"):
+ * the lesson question follows it, and a student cannot answer two. "Did you mean ...?" stays,
+ * and so does an answer that is only a question.
+ */
+export function splitClosingQuestion(text: string): { body: string; closing: string } {
+  const whole = (text || "").trimEnd();
+  let body = whole;
+  for (;;) {
+    let end = body;
+    const last = lastSentenceStart(end);
+    if (last > 0 && NUDGE.test(end.slice(last).trim())) end = end.slice(0, last).trimEnd();
+    // A question mark inside closing quotes is quoted text, not the chat asking.
+    if (!/\?[*_)\s\p{Extended_Pictographic}\uFE0F]*$/u.test(end)) break;
+    const start = lastSentenceStart(end.replace(/\?[^?]*$/, ""));
+    if (/\b(?:did|do) you mean\b/i.test(end.slice(start))) break;
+    if (start <= 0) return { body: "", closing: whole };
+    body = end.slice(0, start).trimEnd();
+  }
+  return { body, closing: whole.slice(body.length).trim() };
+}
+
+function lastSentenceStart(text: string): number {
+  let start = 0;
+  for (const m of text.matchAll(/[.!?]["'”’)*_]*\s+(?=["'“‘(*_]*[A-Z0-9])|\n+/g)) start = m.index! + m[0].length;
+  return start;
+}
+
+/** A side answer without its own closing question; unchanged when it is nothing but a question. */
+export function dropClosingQuestion(text: string): string {
+  return splitClosingQuestion(text).body || text;
+}
+
+/** "Yes" / "okay" is no answer to "What does 'thou' mean?", but it is to "Is thou old?". */
+export function isEmptyReply(utterance: string, question: string): boolean {
+  if (!/^(?:yes+|yeah|yep|yup|ya|sure|okay|ok|alright|fine|no+|nope|nah|hmm+|um+)[\s.,!?]*(?:(?:go on|continue|please|sure)[\s.,!?]*)?$/i.test((utterance || "").trim()))
+    return false;
+  const asked = (question || "").trim();
+  const last = asked.slice(lastSentenceStart(asked)).replace(/^["'“‘(*_\s]+/, "");
+  return !/^(?:is|are|was|were|am|do|does|did|can|could|will|would|should|has|have|had)\b|\b(?:yes or no|true or false|agree)\b|,\s*(?:is|are|do|does|did|can|will)\s+(?:it|he|she|they|we|you)\b/i.test(last);
+}
+
+/** "Is 6x + 4 always even? Why?" -> its yes/no half and what it asks next; null for other questions. */
+function yesNoParts(question: string): { ask: string; next: string } | null {
+  const parts = (question || "").trim().split(/(?<=[.!?])\s+/);
+  const i = parts.findIndex((p) => /^(?:is|are|was|were|do|does|did|can|could|will|would|should|has|have|had)\b.*\?$/i.test(p));
+  if (i < 0 || /\bor\b/i.test(parts[i])) return null; // "open or closed?": yes says nothing
+  const joined = /^(.*?),?\s+and\s+((?:why|how)\b.*\?)$/i.exec(parts[i]);
+  const next = [joined?.[2] || "", ...parts.slice(i + 1)].filter(Boolean).join(" ");
+  return next ? { ask: joined ? `${joined[1]}?` : parts[i], next: next[0].toUpperCase() + next.slice(1) } : null;
+}
+
+function saidYesNo(utterance: string): "yes" | "no" | null {
+  const m = /^(?:(yes+|yeah|yep|yup|ya)|(no+|nope|nah))[\s.,!]*(?:(?:it (?:is|does|can|will)(?: not|n't)?|sir|madam|ma'?am|teacher)[\s.,!]*)?$/i.exec((utterance || "").trim());
+  return m ? (m[1] ? "yes" : "no") : null;
+}
+
+/** The yes/no the saved answer states ("Yes, because…", "…not divisible by 9, so No."), or null. */
+function expectedYesNo(expected: string): "yes" | "no" | null {
+  const m = /^\W*(yes|no)\b/i.exec(expected || "") || /\b(?:so|therefore),?\s+([Yy]es|[Nn]o)\b|[.?!]\s+(Yes|No)\b/.exec(expected || "");
+  return m ? ((m[1] || m[2]).toLowerCase() as "yes" | "no") : null;
+}
+
+/**
+ * A bare "Yes" to a question with two halves ("Is 6x + 4 always even? Why?"): the first half is
+ * taken and only "Why?" is asked. "WRONG" when the saved answer says the opposite; null when this
+ * is not such a reply. Nothing is graded and no try is used until the rest is answered.
+ */
+export function yesNoFirst(s: LessonState, utterance: string, question: string, expected: string): LessonOutcome | "WRONG" | null {
+  const word = saidYesNo(utterance);
+  const parts = word && yesNoParts(question);
+  if (!word || !parts) return null;
+  const right = expectedYesNo(expected);
+  if (right && right !== word) return "WRONG";
+  const again = s.said?.question === question;
+  const lead = again ? "Now tell me the rest:" : right ? "That's right." : "Okay.";
+  const next = parts.next.replace(/\b(why) or why not\b/i, word === "yes" ? "$1" : "$1 not");
+  return { state: { ...s, said: { question, word } }, say: isText(s) ? `${lead} **${next}**` : `${lead} ${next}`, showFigures: false };
+}
+
+/** The answer to grade: the "Yes" already given together with the reason given now. */
+export function withSaid(s: LessonState, utterance: string, question: string): string {
+  if (s.said?.question !== question || /^\W*(?:yes|yeah|yep|no|nope)\b/i.test(utterance)) return utterance;
+  return `${s.said.word === "yes" ? "Yes" : "No"}. ${utterance}`;
+}
+
+/** Topic and step (from 0) where the student stopped in an earlier call or chat. */
+export type LessonPlace = { topicIndex: number; topicTitle: string; step: number };
+
+/** The place sent by the browser at session start; undefined unless it is well formed. */
+export function parseLessonPlace(raw: unknown): LessonPlace | undefined {
+  const p = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const ok = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) < 100;
+  return ok(p.topicIndex) && ok(p.step) && typeof p.topicTitle === "string" && p.topicTitle
+    ? { topicIndex: p.topicIndex, step: p.step, topicTitle: p.topicTitle.slice(0, 300) }
+    : undefined;
+}
+
+/** "start topic 1 from the beginning" / "teach me topic 1 again": the kept place is not used. */
+export function startsOver(utterance: string): boolean {
+  return /\b(?:beginning|start(?:ing)? over|over again|again|restart|(?:from|at) (?:the )?(?:start|scratch|step (?:1|one)|first step))\b/i.test(utterance || "");
+}
+
+/** "continue" / "let's carry on" / "where did we stop?" with no lesson open. */
+export function wantsToContinue(utterance: string): boolean {
+  return /^\s*(?:(?:ok(?:ay)?|yes|yeah|please|so|hi|hello|let'?s|let us|can we|can you|i want to|we can)[\s,.!]+)*(?:continue|resume|carry on|keep going|go on)(?:\s+(?:please|now|the lesson|my lesson|our lesson|the class|from (?:there|where .{3,30})))?[\s.!?]*$|\bwhere (?:did )?(?:we|i) (?:left off|leave off|left|stop(?:ped)?)\b/i.test(utterance || "");
+}
+
+/**
+ * The student gives an answer with no lesson open ("I want to give the answer for 1,2,3,4:
+ * 1+2-3-4"). It must be checked, not taken as the name of a topic to teach.
+ */
+export function offersAnswer(utterance: string): boolean {
+  const t = (utterance || "").trim();
+  if (/\b(?:want|wanna|like|let me|can i|shall i|may i|will)\b.{0,20}\b(?:give|tell|say|change|correct|submit|share)\b.{0,25}\bans(?:wer)?s?\b/i.test(t)) return true;
+  if (/^(?:so |ok(?:ay)? |the |here is |here'?s )*my ans(?:wer)?\b|^(?:the )?ans(?:wer)? (?:is|for|to)\b/i.test(t)) return true;
+  // Only a sum: "1+2-3-4", "= -4". With a "?" it is a sum the student asks about.
+  return !/[a-z?]/i.test(t) && /\d\s*[+\-−–*×÷/]\s*\d/.test(t);
+}
+
+/**
+ * An answer to a question of a step already taught ("my answer for the expression 1,2,3,4:
+ * 1+2-3-4" while step 7 is open): marked by code against that question, then back to the open one.
+ * Null when it is no such expression.
+ */
+export function answeredEarlier(s: LessonState, utterance: string): LessonOutcome | null {
+  if (s.phase !== "check") return null;
+  const t = (utterance || "").replace(/[−–]/g, "-").replace(/\bplus\b/gi, "+").replace(/\b(?:minus|negative)\b/gi, "-");
+  const expr = t.match(/-?\s*\d+(?:\s*[+-]\s*\d+)+/g)?.pop()?.replace(/\s+/g, "");
+  if (!expr) return null;
+  const open = activeCheck(s).question;
+  if (isOpenAsk(open) || expr.match(/\d+/g)!.every((n) => open.includes(n))) return null; // it answers the open question
+  for (let i = s.step - 1; i >= 0; i -= 1) {
+    const check = s.plan.steps[i].check;
+    const grade = check?.question ? gradeOpenAsk(check.question, expr) : null;
+    if (!grade) continue;
+    const value = (expr.match(/[+-]?\d+/g) || []).reduce((sum, n) => sum + Number(n), 0);
+    const shown = expr.replace(/(?<=\d)([+-])/g, " $1 ");
+    const say =
+      grade === "CORRECT"
+        ? `Yes, ${shown} is a right answer to the question in step ${i + 1}. It equals ${value}.`
+        : `Not quite. Step ${i + 1} asked: ${check.question} One right answer is ${bare(check.answer)}.`;
+    return { state: s, say: join(s, [say, resumePrompt(s)]), showFigures: false };
+  }
+  return null;
+}
+
+/** Carry on at the kept step of this topic; null when it does not fit this lesson. */
+export function resumeAtPlace(s: LessonState, place: LessonPlace | null | undefined): LessonState | null {
+  if (!place || place.topicIndex !== s.topicIndex || place.topicTitle !== s.topicTitle) return null;
+  if (place.step < 1 || place.step >= s.plan.steps.length) return null;
+  return withAskFirstFlag({ ...s, step: place.step, phase: "check", attempts: 0 });
+}
+
+/** First words of a lesson: from the start, or from where the student stopped. */
+export function openingOutcome(s: LessonState, place: LessonPlace | null | undefined): LessonOutcome {
+  const at = resumeAtPlace(s, place);
+  if (!at) return { state: s, say: lessonIntro(s), showFigures: true };
+  const lead = `Welcome back! You had reached step ${at.step + 1} of ${s.plan.steps.length}, so let's carry on from there. To start over, say "start topic ${s.topicIndex + 1} from the beginning".`;
+  return { state: at, say: join(at, [lead, stepSpeech(at)]), showFigures: true };
+}
+
+/** The open lesson question once more; nothing is graded and no try is used. */
+export function askAgain(s: LessonState): LessonOutcome {
+  const q =
+    s.phase === "exam" ? examQuestions(s)[s.exam]?.question || "" : s.phase === "explain_back" ? s.plan.explain_back.prompt : activeCheck(s).question;
+  return { state: s, say: label(s, "Okay, here is the question:", "Your turn:", q), showFigures: false };
 }
 
 /** Lesson question to come back to after a side question. */
@@ -1298,10 +1593,65 @@ export function currentCheck(s: LessonState): { question: string; expected: stri
   return { question: c.question, expected: c.answer };
 }
 
+const OPENERS =
+  /^(?:(?:hello|hi|hey|wait|hold on|one (?:second|sec|minute)|excuse me|sorry|but|and|so|ok(?:ay)?|yeah|yes|no|well|actually|um+|uh+|hmm+|sir|madam|ma'?am|teacher|before (?:that|this))\b[\s,.:;!-]*)+/i;
+
+/**
+ * The message ends by asking something ("I said Rakesh only. Can we refer to Rakesh as he?").
+ * Used after grading: a reply with no right point that ends in a question was not an attempt.
+ */
+export function endsWithQuestion(utterance: string): boolean {
+  const last = (utterance || "").trim().match(/[^.!?]+\?\s*$/)?.[0];
+  return !!last && looksLikeSideQuestion(last);
+}
+
+/** Names the lesson uses ("Rakesh", "Mussoorie"): capitalised in the middle of a sentence. */
+function lessonNames(s: LessonState): string[] {
+  const text = lessonText(s);
+  return [...new Set([...text.matchAll(/[a-z,] ([A-Z][a-z]{5,})\b/g)].map((m) => m[1]))];
+}
+
+function lessonText(s: LessonState): string {
+  const p = s.plan;
+  return [
+    ...p.steps.flatMap((st) => [st.explain, st.example, ...(st.key_points || [])]),
+    ...(p.summary || []),
+    ...(p.exam_questions || []).flatMap((q) => [q.question, ...q.answer_points]),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Speech-to-text writes a story name as a sound-alike ("rakish" for Rakesh). A word the lesson
+ * never uses, one vowel away from a lesson name, is that name.
+ */
+export function fixMisheardNames(utterance: string, s: LessonState): string {
+  const names = lessonNames(s);
+  if (!names.length) return utterance;
+  const known = new Set(lessonText(s).toLowerCase().match(/[a-z]+/g) || []);
+  return utterance.replace(/[A-Za-z]{6,}/g, (w) => {
+    const l = w.toLowerCase();
+    if (known.has(l)) return w;
+    return names.find((n) => oneVowelApart(l, n.toLowerCase())) ?? w;
+  });
+}
+
+function oneVowelApart(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  const diff = [...a].flatMap((c, i) => (c === b[i] ? [] : [i]));
+  return diff.length === 1 && /[aeiou]/.test(a[diff[0]]) && /[aeiou]/.test(b[diff[0]]);
+}
+
 /** A question rather than an answer ("why is Mumbai called ...?"): answered, then the lesson resumes. */
 export function looksLikeSideQuestion(utterance: string): boolean {
-  const t = (utterance || "").trim();
+  const raw = (utterance || "").trim();
+  // "But before that, can we say ...?" / "Hello, hold on. Can we ...?": the question starts after the opener.
+  const t = raw.replace(OPENERS, "") || raw;
   if (!t) return false;
+  // "Is it good to say Rakesh every time?" asks how to answer; it is not a guess like "Is it 1875?".
+  if (/^is\s+it\s+(?:good|okay|ok|fine|right|correct|wrong|allowed|necessary|compulsory|better|enough|possible)\s+(?:to|if|for)\b/i.test(t))
+    return true;
   // Lesson meta ("list all the 10 parts") is handled as a command, not a side question.
   if (lessonCommand(t) === "list_steps" || lessonCommand(t) === "roadmap" || lessonCommand(t) === "jump") return false;
   // "Is it 1875?" / "Was it iron ore?" is a guess at the answer, not a new question.

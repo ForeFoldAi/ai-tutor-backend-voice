@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AnswerEvaluatorService } from "./answer-evaluator.service";
 import { describe, it } from "node:test";
 import {
   advance,
@@ -12,10 +13,20 @@ import {
   hookAgain,
   isDontKnow,
   isTopicRequest,
+  jumpToStep,
+  parseJumpStep,
   lessonCard,
   lessonCommand,
   lessonIntro,
   looksLikeSideQuestion,
+  endsWithQuestion,
+  dropClosingQuestion,
+  splitClosingQuestion,
+  isEmptyReply,
+  askAgain,
+  fixMisheardNames,
+  lessonContextForChat,
+  notesExportSpeech,
   openLead,
   activeCheck,
   resumePrompt,
@@ -502,5 +513,131 @@ describe("tutor review fixes", () => {
   it("asks the same question again when there is no easier one", () => {
     const s = { ...begin(), phase: "check" as const };
     assert.match(afterCheck(s, "INCORRECT").say, /try again:.*Question 1\?/is);
+  });
+});
+
+describe("asking for a step again (voice call 2026-12-22)", () => {
+  const at = (n: number): LessonState => ({ ...begin(), phase: "check" as const, step: n });
+
+  it("understands how students say it", () => {
+    for (const t of ["Can you explain me the step one?", "Can you repeat the step one again?", "repeat step 1", "explain the first step", "step one again", "go to step 1"])
+      assert.equal(parseJumpStep(t), 0, t);
+    for (const t of ["repeat the step", "explain this step again", "Can you explain the step one more time?"]) {
+      assert.equal(parseJumpStep(t), null, t);
+      assert.equal(lessonCommand(t), "repeat", t);
+    }
+    for (const t of ["Explain photosynthesis", "what is step one of digestion?", "show me an example", "tell me the answer"])
+      assert.equal(parseJumpStep(t), null, t);
+  });
+
+  it("teaches the same step again and keeps the score", () => {
+    const s = { ...at(0), attempts: 1, asked: 1 };
+    const out = jumpToStep(s, 0);
+    assert.match(out.say, /^Sure, let's go over step 1 again\./);
+    assert.deepEqual([out.state!.attempts, out.state!.asked], [1, 1]);
+    assert.match(jumpToStep(at(1), 0).say, /^Sure, let's go back to step 1\./);
+  });
+
+  it("'I don't know' is not called wrong", () => {
+    assert.equal(isDontKnow("I don't know how it will be calculated."), true);
+    assert.match(afterCheck(at(0), "INCORRECT").say, /^No problem\. Let me explain/);
+    assert.match(afterCheck(at(0), "INCORRECT", "seven").say, /^Not quite\./);
+  });
+});
+
+describe("a question during the practice test (Cherry Tree, 2026-12-21)", () => {
+  const third =
+    "Hello, hold on. I said Rakesh only. In the second question you said Rakesh, Rakesh every time. Is it good to say Rakesh every time or can we refer Rakesh as he?";
+  const cherry = (): LessonState => {
+    const s = begin();
+    return {
+      ...s,
+      phase: "exam",
+      exam: 1,
+      plan: {
+        ...s.plan,
+        exam_questions: [
+          { marks: 3, question: "How did it start?", answer_points: ["One day Rakesh kept one seed."] },
+          { marks: 5, question: "What challenges did the tree face?", answer_points: ["A goat ate all its leaves."] },
+        ],
+      },
+    };
+  };
+
+  it("sees the question behind an opener, but not in an answer or a guess", () => {
+    assert.equal(looksLikeSideQuestion("But before that, can we say rakish, rakish every time in the answer?"), true);
+    assert.equal(looksLikeSideQuestion("Is it good to say Rakesh every time?"), true);
+    assert.equal(endsWithQuestion(third), true);
+    for (const a of ["Hmm, is it 1875?", "So the goat ate its leaves", "Yeah, the tree grew back", "A goat ate it. Is that right?"]) {
+      assert.equal(looksLikeSideQuestion(a), false, a);
+      assert.equal(endsWithQuestion(a), false, a);
+    }
+  });
+
+  it("does not grade a question or remark as an answer, but a right point still counts", async () => {
+    const grader = (raw: string) => new AnswerEvaluatorService({ complete: async () => raw } as never);
+    const pts = ["A goat ate all its leaves."];
+    assert.equal((await grader('{"attempt":false,"covered":[]}').gradePoints("Q", pts, "Yeah, I'm saying Rakesh only.")).notAnswer, true);
+    assert.equal((await grader('{"attempt":true,"covered":[]}').gradePoints("Q", pts, "It was hot")).notAnswer, false);
+    assert.equal((await grader('{"attempt":false,"covered":[1]}').gradePoints("Q", pts, "A goat ate it. Can I add more?")).notAnswer, false);
+    // Grader down: the wording alone still protects the student.
+    const down = new AnswerEvaluatorService({ complete: async () => { throw new Error("429"); } } as never);
+    assert.equal((await down.gradePoints("Q", pts, third)).notAnswer, true);
+  });
+
+  it("repairs a misheard story name only", () => {
+    assert.equal(fixMisheardNames("Yeah, I'm saying rakish only.", cherry()), "Yeah, I'm saying Rakesh only.");
+    assert.equal(fixMisheardNames("The leaves were eaten in winter", cherry()), "The leaves were eaten in winter");
+  });
+
+  it("gives the chat the finished questions without the open one's answer", () => {
+    const ctx = lessonContextForChat(cherry());
+    assert.match(ctx, /Rakesh kept one seed/);
+    assert.doesNotMatch(ctx, /goat ate/);
+  });
+
+  it("reads facts without exercises or double full stops", () => {
+    const s = cherry();
+    s.plan.content_checklist = [
+      { id: "c1", kind: "case", text: "Rakesh is six.", required: true },
+      { id: "c2", kind: "activity", text: "Arrange 10 events of the story in correct order.", required: true },
+    ];
+    const say = notesExportSpeech(s);
+    assert.match(say, /Must-know facts: Rakesh is six\.$/);
+  });
+});
+
+describe("one question per turn after a side question (Harvest Hymn, 2026-12-21)", () => {
+  it("drops the chat's own closing question", () => {
+    assert.equal(
+      dropClosingQuestion("You need \"thou\" to understand who the farmers are praising. Ready to try one word?"),
+      "You need \"thou\" to understand who the farmers are praising.",
+    );
+    assert.equal(dropClosingQuestion("It is an old word. Can you guess what \"thou\" means? Just guess!"), "It is an old word.");
+    assert.equal(dropClosingQuestion("It is old.\n\n**Want to try one?** 😊"), "It is old.");
+    assert.equal(dropClosingQuestion("It is old. Ready? Shall we start?"), "It is old.");
+  });
+  it("keeps statements, mid-answer and quoted questions, and clarifications", () => {
+    for (const t of [
+      "Why learn them? Because they unlock the poem.",
+      "The poet asks, \"Who art thou?\"",
+      "I didn't catch that. Did you mean the word hymn?",
+      "Which word?",
+      "",
+    ])
+      assert.equal(dropClosingQuestion(t), t);
+    assert.deepEqual(splitClosingQuestion("Which word?"), { body: "", closing: "Which word?" });
+  });
+  it("asks again on a bare yes, unless the question is a yes/no one", () => {
+    const q = "What does the archaic word 'thou' mean?";
+    assert.equal(isEmptyReply("Yes.", q), true);
+    assert.equal(isEmptyReply("okay", q), true);
+    assert.equal(isEmptyReply("You", q), false);
+    assert.equal(isEmptyReply("Yes", "Is 64 a square number?"), false);
+    assert.equal(isEmptyReply("No", "A locker is toggled twice. Does it stay open?"), false);
+    const s = afterHook(begin()).state!;
+    const out = askAgain(s);
+    assert.equal(out.state, s);
+    assert.match(out.say, /^Okay, here is the question: Question 1\?$/);
   });
 });

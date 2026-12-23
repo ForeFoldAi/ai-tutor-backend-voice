@@ -97,7 +97,10 @@ function isBracketNoise(text: string): boolean {
   return BRACKET_ONLY_RE.test((text || "").trim());
 }
 
-export function isMeaningfulTranscript(text: string): boolean {
+/** Two- and three-letter sounds that are not an answer. "Sun", "ice", "cow" are. Keep in sync with voice_stt_postprocess.py. */
+const FILLER_WORDS = new Set("um uh uhm hm hmm mm mmm ah aah oh ooh eh er erm huh the an and so of to is it in on at".split(" "));
+
+export function isMeaningfulTranscript(text: string, opts: { awaitingAnswer?: boolean } = {}): boolean {
   const raw = (text || "").trim();
   if (isNumericAnswer(raw)) return true;
   if (raw.length < 2 && !/^\d$/.test(raw)) return false;
@@ -111,7 +114,10 @@ export function isMeaningfulTranscript(text: string): boolean {
   if (words.length === 1) {
     const w = junkKey(words[0]);
     if (WHISPER_JUNK.has(w)) return false;
-    return SHORT_OK.has(w) || NUMBER_WORDS.has(w) || /^\d+$/.test(w) || w.length >= 4;
+    if (SHORT_OK.has(w) || NUMBER_WORDS.has(w) || /^\d+$/.test(w)) return true;
+    // Whisper writes "you" on silence, but it is also the answer to "What does 'thou' mean?".
+    if (w === "you") return !!opts.awaitingAnswer;
+    return w.length >= 2 && /[aeiouy]/.test(w) && !FILLER_WORDS.has(w);
   }
   return words.some((w) => w.length >= 2);
 }
@@ -172,6 +178,9 @@ export function postprocessTranscript(text: string, subjectName = ""): string {
  * produces fluent stock lines ("Thank you.", "I'm not sure.", "It's a very good
  * time.") with a low avg_logprob; a real short reply decodes confidently.
  */
+/** One-word lines Whisper makes up on noise. */
+const STOCK_ONE_WORD = /^(?:thanks|bye|goodbye|you|so|oh|okay)\b[.!?]*$/i;
+
 export function isLowConfidenceShort(
   text: string,
   confidence: number | undefined,
@@ -183,6 +192,8 @@ export function isLowConfidenceShort(
   // what a student says to "What do you get?". Noise hallucinates stock phrases, not numbers.
   if (opts.awaitingAnswer && isNumericAnswer(text) && confidence >= minConfidence - 0.6) return false;
   const words = (text || "").trim().split(/\s+/).filter(Boolean).length;
+  // One word answering the tutor ("Red.") has no context either: it decodes around -0.6 to -0.9.
+  if (opts.awaitingAnswer && words === 1 && !STOCK_ONE_WORD.test(text.trim())) return confidence < minConfidence - 0.25;
   return words <= 3 && confidence < minConfidence;
 }
 
@@ -247,6 +258,15 @@ export function isShortQuestionEcho(user: string, assistant: string): boolean {
 export function trimTrailingHang(pcm: Int16Array, hangMs: number, padMs = 300, sampleRate = 16000): Int16Array {
   const drop = Math.floor((sampleRate * Math.max(0, hangMs - padMs)) / 1000);
   return drop > 0 && pcm.length - drop >= sampleRate * 0.2 ? pcm.subarray(0, pcm.length - drop) : pcm;
+}
+
+/** Loudest quarter second: averaging a soft one-word answer with the silence around it hid it. */
+export function loudestRms(pcm: Int16Array, sampleRate = 16000): number {
+  const win = sampleRate / 4;
+  if (pcm.length <= win) return pcmSpeechRms(pcm);
+  let best = 0;
+  for (let i = 0; i + win <= pcm.length; i += win / 2) best = Math.max(best, pcmSpeechRms(pcm.subarray(i, i + win)));
+  return best;
 }
 
 /** RMS of int16 PCM — gate silence/noise before Whisper hallucinates. */
@@ -350,4 +370,32 @@ export function padShortClip(pcm: Int16Array, sampleRate = 16000, maxMs = 1500, 
   const out = new Int16Array(pcm.length + pad * 2);
   out.set(pcm, pad);
   return out;
+}
+
+
+/**
+ * Whisper sometimes writes its prompt back before the student's words: the tutor's last question
+ * goes into the prompt, and "Which use sounds most interesting to you? Tell me about the uses of
+ * concave mirrors." came back after a barge-in (live voice test 2026-12-21). Drop that copy.
+ */
+export function stripPromptLeak(text: string, lastAssistant: string): string {
+  const t = (text || "").trim();
+  const asked = (lastAssistant || "").match(/[^.!?]*\?/g)?.pop()?.trim() || "";
+  const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
+  const q = norm(asked);
+  if (q.length < 3) return t;
+  const words = t.split(/\s+/);
+  let i = 0;
+  let k = 0;
+  // Walk the transcript's words while they repeat the question, word for word.
+  while (i < words.length && k < q.length) {
+    const w = norm(words[i]);
+    if (!w.length) { i++; continue; }
+    if (w.join(" ") !== q.slice(k, k + w.length).join(" ")) break;
+    k += w.length;
+    i++;
+  }
+  if (k < q.length) return t;
+  const rest = words.slice(i).join(" ").trim();
+  return rest || t;
 }

@@ -87,6 +87,18 @@ export function collectionName(board: string, classLevel: string, subject: strin
   return `${board}_${classLevel}_${subject}`.replace(/ /g, "_");
 }
 
+type LessonReply = TopicLessonPayload & {
+  progress?: { status?: string; retry_in?: number };
+  ready_topics?: { topic_index: number; topic_title: string }[];
+};
+
+export type LessonBuildResult = {
+  lesson: TopicLessonPayload | null;
+  /** The AI is busy: seconds until a new try can work. Unset = the build failed. */
+  retryInSec?: number;
+  readyTopics: { topicIndex: number; topicTitle: string }[];
+};
+
 type NdjsonEvent = {
   type?: string;
   content?: string;
@@ -364,6 +376,52 @@ export class RagClient {
     matchContent?: boolean;
     signal?: AbortSignal;
   }): Promise<TopicLessonPayload | null> {
+    const body = await this.postLesson(opts, opts.resolveOnly ? 8000 : 60000);
+    return body?.found ? body : null;
+  }
+
+  /** Build (or load) a topic's lesson; when there is none, say why and what else is ready. */
+  async buildLesson(opts: { token: string; scope: SessionScope; topicIndex: number; signal?: AbortSignal }): Promise<LessonBuildResult> {
+    // The whole build with short rate-limit waits; the student is not blocked meanwhile.
+    const body = await this.postLesson(opts, 240000);
+    if (body?.found) return { lesson: body, readyTopics: [] };
+    return {
+      lesson: null,
+      retryInSec: body?.progress?.status === "waiting" ? body.progress.retry_in ?? 60 : undefined,
+      readyTopics: (body?.ready_topics || []).map((t) => ({ topicIndex: t.topic_index, topicTitle: t.topic_title })),
+    };
+  }
+
+  /** How far a running build has got (POST /auth/topic-lesson/progress); null when none is running. */
+  async lessonProgress(token: string, scope: SessionScope, topicIndex: number): Promise<{ percent: number; stage: string } | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson/progress`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ chapter_ids: scope.chapterIds, topic_index: topicIndex }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) return null;
+      const p = (await res.json()) as { status?: string; percent?: number; stage?: string };
+      return p.status === "building" ? { percent: p.percent ?? 0, stage: p.stage ?? "" } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async postLesson(
+    opts: {
+      token: string;
+      scope: SessionScope;
+      topicRef?: string;
+      topicIndex?: number;
+      currentIndex?: number;
+      resolveOnly?: boolean;
+      matchContent?: boolean;
+      signal?: AbortSignal;
+    },
+    timeoutMs: number,
+  ): Promise<LessonReply | null> {
     try {
       const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson`, {
         method: "POST",
@@ -376,16 +434,16 @@ export class RagClient {
           resolve_only: !!opts.resolveOnly,
           match_content: !!opts.matchContent,
         }),
-        signal: opts.signal ?? AbortSignal.timeout(opts.resolveOnly ? 8000 : 60000),
+        // The caller's signal only fires when the student interrupts: always keep the time limit too.
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(opts.signal ? [opts.signal] : [])]),
       });
       if (!res.ok) {
         this.log.warn(`topic-lesson http ${res.status}`);
         return null;
       }
-      const body = (await res.json()) as TopicLessonPayload;
-      return body?.found ? body : null;
+      return (await res.json()) as LessonReply;
     } catch (err) {
-      this.log.warn(`topic-lesson ${err}`);
+      if (!opts.signal?.aborted) this.log.warn(`topic-lesson ${err}`);
       return null;
     }
   }

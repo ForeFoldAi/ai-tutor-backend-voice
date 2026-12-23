@@ -56,6 +56,8 @@ describe("recall detection", () => {
       "Can you tell me the first step?",
       "Can you discuss the first example?",
       "What did we learn at the start?",
+      // Screenshot 2026-12-21: a question on how to word the answer.
+      "But before that, can we say rakish, rakish every time in the answer?",
     ]) {
       assert.equal(isRecallQuestion(q), false, `should NOT be recall: ${q}`);
     }

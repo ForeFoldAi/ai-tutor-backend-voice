@@ -4,7 +4,7 @@ import { MSG } from "../../common/messages";
 import { voiceLog } from "../../common/logger";
 import { floatToInt16, int16ToFloat, packPcm, PCM_SAMPLE_RATE, resample, unpackPcm } from "../../audio/pcm";
 import { SileroVad, loadSilero } from "../../audio/vad";
-import { createPcmIngest, finishPcm, invalidatePcm, offerPcm, takeLatest, type PcmIngest } from "./pcm-ingest";
+import { createPcmIngest, finishPcm, invalidatePcm, offerPcm, takeNext, type PcmIngest } from "./pcm-ingest";
 import { CHUNK_MIN_CHARS, SentenceStream, speakable } from "../../audio/sentences";
 import { forEachWithPrefetch, type PreparedSpeech } from "../../audio/speech-prefetch";
 import {
@@ -16,7 +16,7 @@ import { SessionOwnershipService } from "../conversation/session-ownership.servi
 import { ConversationSummaryService } from "../conversation/conversation-summary.service";
 import { appendStudentLog } from "../conversation/conversation-memory.service";
 import { ProgressService } from "../progress/progress.service";
-import { RagClient, RagAuthError, RagResult, mergeImages } from "../rag/rag.client";
+import { type LessonBuildResult, RagClient, RagAuthError, RagResult, mergeImages } from "../rag/rag.client";
 import type { QuizItem, RagRelatedImage } from "../tutor/interfaces";
 import { AnswerEvaluatorService } from "../tutor/answer-evaluator.service";
 import { nextDifficulty } from "../tutor/difficulty-manager.service";
@@ -45,7 +45,9 @@ import { RecallService } from "../tutor/recall.service";
 import {
   advance,
   bare,
+  activeCheck,
   afterAskFirst,
+  afterAskFirstCorrect,
   afterCheck,
   afterExam,
   afterExplainBack,
@@ -58,20 +60,35 @@ import {
   examQuestions,
   exampleFor,
   finish,
+  fixMisheardNames,
   hintFor,
   isDontKnow,
+  isStepRequest,
   isTopicRequest,
   jumpToStep,
   lessonCard,
   lessonCommand,
   lessonContextForChat,
-  lessonIntro,
   lessonOpening,
   listStepsOutcome,
   looksLikeSideQuestion,
   parseJumpStep,
   repeatStep,
   resumePrompt,
+  askAgain,
+  dropClosingQuestion,
+  splitClosingQuestion,
+  isEmptyReply,
+  answeredEarlier,
+  offersAnswer,
+  openingOutcome,
+  resumeAtPlace,
+  startsOver,
+  wantsToContinue,
+  type LessonPlace,
+  type TopicLessonPayload,
+  withSaid,
+  yesNoFirst,
   startLesson,
   stepFigures,
   stepSpeech,
@@ -83,6 +100,14 @@ import {
   topicPick,
 } from "../tutor/topic-lesson";
 import { AnswerGrade, ChatTurn, SessionScope, TutorAction } from "../tutor/interfaces";
+import {
+  isTopicsListRequest,
+  isWaitingRemark,
+  LESSON_GRACE_MS,
+  lessonStatusSpeech,
+  lessonWaitSpeech,
+  type LessonBuildCard,
+} from "../tutor/lesson-wait";
 import { WHICH_TOPIC_SPEECH, type ReplyMode } from "../tutor/reply-mode";
 import { turnStillActive } from "../tutor/turn-commit";
 import {
@@ -95,18 +120,28 @@ import {
 import {
   isLikelyEcho,
   isLowConfidenceShort,
+  loudestRms,
   isShortQuestionEcho,
   isMeaningfulTranscript,
   pcmSpeechRms,
   postprocessTranscript,
   stripLeadIn,
+  stripPromptLeak,
   trimTrailingHang,
   expectsNumericAnswer,
   fixNumberHomophones,
   padShortClip,
 } from "./stt-quality";
 import { confirmReply, confirmationLine, needsConfirmation } from "./stt-confirm";
-import { callCommand } from "./call-commands";
+import { callCommand, stripTrailingStop } from "./call-commands";
+
+/** "yes", "okay", "no" — a reply to the think-first prompt that is not an attempt at it. */
+function isBareAck(text: string): boolean {
+  return /^(?:yes+|yeah|yep|yup|ya|sure|okay|ok|alright|fine|no+|nope|nah|hmm+|um+)[\s.,!?]*(?:(?:go on|continue|please|sure)[\s.,!?]*)?$/i.test((text || "").trim());
+}
+
+/** After a barge-in, this long the student's words skip the echo window and the unsure-STT drop. */
+const BARGE_GRACE_MS = 6000;
 import { WhisperSttProvider } from "./providers/whisper.stt";
 import { TtsProvider } from "./providers/tts.provider";
 import { FillerIntent, PreparedFiller, ThinkingFillerService } from "./thinking-filler.service";
@@ -170,6 +205,8 @@ type Live = {
   turnQ: Promise<void>;
   /** Epoch ms the tutor last finished speaking (echo window). */
   lastSpokeAt: number;
+  /** Epoch ms the student last cut the tutor off; the words that did it are real speech, not echo. */
+  bargedAt: number;
   /** Audio of the last dispatched utterance until reply audio starts; resumed speech merges into it. */
   pendingPcm: Int16Array | null;
   pendingAt: number;
@@ -177,6 +214,17 @@ type Live = {
   utterGen: number;
   /** Current capture continues an already-accepted utterance, so its own voiced length doesn't gate it. */
   merged: boolean;
+  /** Lesson being built in the background; it starts by itself when ready. */
+  lessonWait?: LessonWait;
+};
+
+type LessonWait = {
+  card: LessonBuildCard;
+  /** Epoch ms of the next try while the AI is busy. */
+  retryAt: number;
+  ctl: AbortController;
+  /** Outcome of the first try, for the turn that asked. */
+  first: Promise<LessonBuildResult | null>;
 };
 
 /**
@@ -273,6 +321,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     agentMode?: AssistantAgentMode;
     conversationHistory?: ChatTurn[];
     replyMode?: ReplyMode;
+    lessonPlace?: LessonPlace;
   }): Promise<VoiceSession> {
     if (this.draining) throw new Error("server_draining");
     const id = randomUUID();
@@ -293,6 +342,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       studentLog: history.filter((t) => t.role === "user").map((t) => t.content),
       state: "IDLE",
     });
+    session.lessonPlace = opts.lessonPlace;
     await this.memory.save(session);
     // ponytail: remote redis/postgres must not block session_ready
     void this.progress.startSession({
@@ -329,6 +379,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const prev = this.live.get(sessionId);
     if (prev) {
       prev.abort.abort();
+      prev.lessonWait?.ctl.abort();
       this.clearFiller(prev);
     }
     const live: Live = {
@@ -358,6 +409,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       turnUtterance: "",
       turnQ: Promise.resolve(),
       lastSpokeAt: 0,
+      bargedAt: 0,
       pendingPcm: null,
       pendingAt: 0,
       utterGen: 0,
@@ -366,6 +418,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     this.live.set(sessionId, live);
     void this.memory.get(sessionId).then((s) => {
       if (s) live.fillerCohort = this.filler.enabledFor(s.studentId);
+      // A dropped connection must not lose the lesson the student is waiting for.
+      if (s?.pendingLesson && !live.lessonWait && this.live.get(sessionId) === live) {
+        this.waitForLesson(live, s, s.pendingLesson.topicIndex, s.pendingLesson.topicTitle);
+      }
     });
     return "ok";
   }
@@ -377,6 +433,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (owner !== undefined && live && live.owner !== owner) return;
     if (live) {
       live.abort.abort();
+      live.lessonWait?.ctl.abort();
       this.clearFiller(live);
       this.filler.release(sessionId);
       this.live.delete(sessionId);
@@ -413,7 +470,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     void this.drainPcm(live, buf);
   }
 
-  /** Infer the frame we have, then the newest one that arrived while we were busy. */
+  /** Infer the frame we have, then those that arrived while we were busy. */
   private async drainPcm(live: Live, first: Buffer): Promise<void> {
     let frame: Buffer | null = first;
     try {
@@ -424,7 +481,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         } catch (err) {
           this.log.warn(`vad ${err}`);
         }
-        frame = takeLatest(live.pcm);
+        frame = takeNext(live.pcm);
       }
     } finally {
       const pending = finishPcm(live.pcm);
@@ -504,7 +561,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const continuation = live.merged;
     live.merged = false;
     const tooBrief = !continuation && live.vad.lastVoicedMs < config.sttMinVoicedMs;
-    if (tooBrief || Date.now() - live.lastSpokeAt < config.sttPostPlaybackMs) {
+    // The echo window must not swallow the words that cut the tutor off: a one-word "Stop."
+    // ends well inside it and was dropped whole (live voice test 2026-12-21).
+    const justBarged = Date.now() - live.bargedAt < BARGE_GRACE_MS;
+    if (tooBrief || (!justBarged && Date.now() - live.lastSpokeAt < config.sttPostPlaybackMs)) {
       if (tooBrief) voiceLog("utterance_dropped", { sessionId: live.sessionId, voicedMs: live.vad.lastVoicedMs });
       live.vad.reset();
       // Client left PROCESSING after student_stopped — release it; no LLM turn.
@@ -525,6 +585,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const session = await this.memory.get(sessionId);
     if (!session || session.replyMode === mode) return;
     session.replyMode = mode;
+    if (mode === "normal") this.stopLessonWait(this.live.get(sessionId), session);
     const lesson = session.lesson;
     const unfinished = !!lesson && lesson.phase !== "done";
     if (mode === "normal" && unfinished && !lesson!.paused) {
@@ -565,6 +626,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const live = this.live.get(sessionId);
     live?.abort.abort();
     if (live) {
+      live.bargedAt = Date.now();
       const wasAudible = live.speaking || this.fillerAudible(live);
       if (this.fillerAudible(live)) {
         voiceLog("filler_interrupted", { sessionId });
@@ -606,6 +668,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
     const live = this.live.get(sessionId);
     live?.abort.abort();
+    live?.lessonWait?.ctl.abort();
     if (live) this.clearFiller(live);
     this.filler.release(sessionId);
     live?.emit("session_ended");
@@ -632,7 +695,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     await this.memory.save(session);
 
     const minSamples = Math.floor((PCM_SAMPLE_RATE * config.sttMinUtteranceMs) / 1000);
-    if (pcm.length < minSamples || pcmSpeechRms(pcm) < config.sttMinSpeechRms) {
+    if (pcm.length < minSamples || loudestRms(pcm) < config.sttMinSpeechRms) {
       session.state = "LISTENING";
       await this.memory.save(session);
       live?.emit("ai_stopped_processing");
@@ -661,14 +724,18 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
     voiceLog("stt", { sessionId, studentId: session.studentId, sttMs: Date.now() - t0, sttProvider: provider, sttConfidence: confidence });
     if (superseded()) return;
-    text = fixNumberHomophones(stripLeadIn(postprocessTranscript(text, session.scope.subject)), expectNumber);
+    text = stripTrailingStop(fixNumberHomophones(stripLeadIn(stripPromptLeak(postprocessTranscript(text, session.scope.subject), lastAssistant)), expectNumber));
     if (expectNumber && isPrimerEcho(text)) text = "";
-    const unsure = isLowConfidenceShort(text, confidence, config.sttMinShortConfidence, {
-      awaitingAnswer: session.tutor.awaitingAnswer || /\?\s*$/.test(lastAssistant.trim()),
-    });
+    if (session.lesson && !session.lesson.paused) text = fixMisheardNames(text, session.lesson);
+    // Words said over the tutor passed the client's speech check to cut it off: a short "Stop."
+    // or "Forty nine." there is deliberate, not noise, even when Whisper is unsure of it.
+    const afterBarge = !!live && Date.now() - live.bargedAt < BARGE_GRACE_MS;
+    const command = agentModeOff(session) ? callCommand(text, session.speechRateOffset ?? 0) : null;
+    const awaitingAnswer = afterBarge || session.tutor.awaitingAnswer || /\?\s*$/.test(lastAssistant.trim());
+    const unsure = !command && isLowConfidenceShort(text, confidence, config.sttMinShortConfidence, { awaitingAnswer });
     if (unsure) voiceLog("utterance_dropped", { sessionId, sttConfidence: confidence });
     const echo = !!text && (isLikelyEcho(text, lastAssistant) || isShortQuestionEcho(text, lastAssistant));
-    if (!text || unsure || !isMeaningfulTranscript(text) || echo) {
+    if (!text || unsure || !isMeaningfulTranscript(text, { awaitingAnswer }) || echo) {
       if (echo) voiceLog("utterance_dropped", { sessionId, dropReason: "echo" });
       session.state = "LISTENING";
       await this.memory.save(session);
@@ -677,10 +744,17 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (text && (unsure || echo)) live?.emit("utterance_ignored", { reason: echo ? "echo" : "unclear" });
       return;
     }
-    // Phase 3 #17: "slower", "repeat that" steer the call — no LLM, no misreading as a question.
-    const command = agentModeOff(session) ? callCommand(text, session.speechRateOffset ?? 0) : null;
+    // Phase 3 #17: "slower", "repeat that", "stop" steer the call — no LLM, no misreading as a question.
     if (command) {
       live?.emit("transcript", userTranscriptCommitted(0, text));
+      if (command.kind === "stop") {
+        // "Hold on" mid-lesson is not an answer and not confusion: nothing moves, the tutor listens.
+        voiceLog("call_stop", { sessionId });
+        session.state = "LISTENING";
+        await this.memory.save(session);
+        await this.speak(sessionId, command.line);
+        return;
+      }
       if (command.kind === "rate") {
         session.speechRateOffset = command.offset;
         await this.memory.save(session);
@@ -750,7 +824,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     sessionId: string,
     utterance: string,
     t0 = Date.now(),
-    opts: { filler?: boolean; synthetic?: boolean; imageIds?: string[] } = {},
+    opts: { filler?: boolean; synthetic?: boolean; lessonReady?: TopicLessonPayload; imageIds?: string[] } = {},
   ): Promise<void> {
     const live = this.live.get(sessionId);
     const session = await this.memory.get(sessionId);
@@ -869,7 +943,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       // Topic lesson mode: "start topic 4" / "next topic" / "Explain <topic title>" opens a
       // step-by-step lesson; while one runs, replies are its answers, commands or side questions.
       const lessonOut =
-        !recall && !opts.synthetic ? await this.lessonTurn(session, utterance, live, speech, turnId, signal) : null;
+        !recall && (!opts.synthetic || opts.lessonReady)
+          ? await this.lessonTurn(session, utterance, live, speech, turnId, signal, opts.lessonReady)
+          : null;
       if (lessonOut && "resume" in lessonOut) {
         lessonResume = lessonOut.resume;
         (session as VoiceSession & { lessonContext?: string }).lessonContext = lessonOut.lessonContext;
@@ -995,6 +1071,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           signal,
           query: utterance,
           guardNotFound: true,
+          dropClosing: !!lessonResume,
           followup: ragFollowup,
           imageIds: opts.imageIds,
         });
@@ -1181,13 +1258,19 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     speech: SpeechStream,
     turnId: number,
     signal: AbortSignal | undefined,
+    /** The lesson the background build finished: it starts by itself, and is not fetched again. */
+    lessonReady?: TopicLessonPayload,
   ): Promise<
     | { reply: string; tail: string; action: TutorAction }
     | { resume: string; lessonContext: string }
     | null
   > {
     // Normal reply toggle: no lesson starts or runs; a paused one waits for the switch back.
-    if (session.replyMode === "normal") return null;
+    if (session.replyMode === "normal") {
+      // Switched to Normal reply before the lesson was ready: do not keep trying to start it.
+      if (lessonReady) this.stopLessonWait(live, session);
+      return null;
+    }
     const lesson = session.lesson;
     const active = !!lesson && !lesson.paused && lesson.phase !== "done";
     // "3" right after "Which topic should we start with?" picks topic 3.
@@ -1196,44 +1279,87 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       utterance = topicPick(utterance, lastTutor) ?? utterance;
     }
 
+    // Back after an earlier call: "continue" means the lesson they were in.
+    if (!active && session.lessonPlace && wantsToContinue(utterance)) utterance = `Continue topic ${session.lessonPlace.topicIndex + 1}`;
+    if (isTopicRequest(utterance) && startsOver(utterance)) session.lessonPlace = undefined;
+
+    // "Can you list out the topics?" is answered with the list, not read as a question about one.
+    if (!active && !lessonReady && isTopicsListRequest(utterance)) return null;
+
+    const waiting = lessonReady ? undefined : live?.lessonWait;
+    if (waiting && !active && !isTopicRequest(utterance) && isWaitingRemark(utterance)) {
+      return { reply: lessonStatusSpeech(this.waitCard(waiting)), tail: "", action: "ANSWER" };
+    }
+
+    // "I want to give the answer for 1,2,3,4: 1+2-3-4" is an answer, not a topic: it is checked,
+    // with the lesson they were in picked up again (live test 2026-12-23: it reopened step 1).
+    if (!active && !lessonReady && !isTopicRequest(utterance) && offersAnswer(utterance)) {
+      const place = waiting ? undefined : session.lessonPlace;
+      const saved = place
+        ? await this.rag.topicLesson({ token: session.accessToken, scope: session.scope, topicIndex: place.topicIndex, signal })
+        : null;
+      const state = saved ? startLesson(saved) : null;
+      const at = state ? resumeAtPlace(state, place) : null;
+      if (!at || signal?.aborted) return null;
+      session.lesson = at;
+      session.lessonPlace = undefined;
+      const marked = answeredEarlier(at, utterance);
+      if (marked) return this.lessonReply(session, live, speech, turnId, marked, "");
+      live?.emit("lesson_step", { turnId, card: lessonCard(at) });
+      return { resume: resumePrompt(at), lessonContext: lessonContextForChat(at) };
+    }
+
     const lessonMode = session.replyMode === "lesson" && !active;
-    if (isTopicRequest(utterance) || lessonMode) {
+    if ((isTopicRequest(utterance) && !(active && isStepRequest(utterance))) || lessonMode) {
       // Lesson mode: an ordinary question ("what is urbanisation?") opens the topic that teaches it.
-      const resolved = await this.rag.topicLesson({
+      const resolved = lessonReady ?? await this.rag.topicLesson({
         token: session.accessToken,
         scope: session.scope,
         topicRef: utterance,
         currentIndex: lesson?.topicIndex,
         resolveOnly: true,
-        matchContent: lessonMode,
+        // While a picked lesson is being built, a question is just answered: it must not
+        // replace the pick with another topic.
+        matchContent: lessonMode && !waiting,
         signal,
       });
       if (resolved) {
+        if (waiting && waiting.card.topicIndex === resolved.topic_index) {
+          return { reply: lessonStatusSpeech(this.waitCard(waiting)), tail: "", action: "ANSWER" };
+        }
         // The same topic again ("continue topic 4") resumes where the student left off.
-        if (lesson && lesson.topicIndex === resolved.topic_index && lesson.phase !== "done") {
+        if (lesson && lesson.topicIndex === resolved.topic_index && lesson.phase !== "done" && !startsOver(utterance)) {
           const resumed: LessonState = { ...lesson, paused: false } as LessonState;
           session.lesson = resumed;
+          this.stopLessonWait(live, session);
           const say =
             resumed.phase === "check" ? `Let's continue topic ${resumed.topicIndex + 1}. ${stepSpeech(resumed)}` : resumePrompt(resumed);
           return this.lessonReply(session, live, speech, turnId, { state: resumed, say, showFigures: true }, "");
         }
-        const opening = lessonOpening(resolved.topic_index, resolved.topic_title);
+        const title = lessonOpening(resolved.topic_index, resolved.topic_title);
+        const opening = lessonReady ? title.replace(/^Sure!/, "Your lesson is ready!") : title;
         this.streamSay(live, session, speech, opening);
-        const full = await this.rag.topicLesson({
-          token: session.accessToken,
-          scope: session.scope,
-          topicIndex: resolved.topic_index,
-          signal,
-        });
-        const state = full ? startLesson(full) : null;
+        // Fetching a ready lesson again could be slow: the student heard "I'm preparing this lesson
+        // now" and "Your lesson is ready!" twice (live voice test 2026-12-23).
+        const opened = lessonReady ? null : await this.openLesson(live, session, resolved.topic_index, resolved.topic_title, signal);
+        const payload = lessonReady ?? opened?.result?.lesson;
+        const state = payload ? startLesson(payload) : null;
         if (!state) {
-          // No plan (pages not found / LLM down): answer as a normal turn after the opening.
-          voiceLog("lesson_unavailable", { sessionId: session.id, topic: resolved.topic_title });
-          return { resume: "", lessonContext: "" };
+          const card: LessonBuildCard = opened?.card ?? {
+            topicIndex: resolved.topic_index, topicTitle: resolved.topic_title, status: "failed", percent: 0, stage: "", readyTopics: [],
+          };
+          if (lessonReady) this.stopLessonWait(live, session);
+          voiceLog(`lesson_${card.status}`, { sessionId: session.id, topic: resolved.topic_title });
+          const say = lessonWaitSpeech(card);
+          return { reply: `${opening} ${say}`, tail: speech.dispatched > 0 ? say : "", action: "ANSWER" };
         }
+        // Cut off by the student: the background wait still starts the lesson afterwards.
+        if (!signal?.aborted) this.stopLessonWait(live, session);
         this.prefetchTopic(session, state.topicIndex + 1);
         voiceLog("lesson_start", { sessionId: session.id, topic: state.topicTitle, steps: state.plan.steps.length });
-        return this.lessonReply(session, live, speech, turnId, { state, say: lessonIntro(state), showFigures: true }, opening);
+        const first = openingOutcome(state, session.lessonPlace);
+        if (session.lessonPlace?.topicIndex === state.topicIndex) session.lessonPlace = undefined;
+        return this.lessonReply(session, live, speech, turnId, first, opening);
       }
     }
     // Topic just finished: "answers of the 3 questions" / "first question" mean the practice test.
@@ -1241,6 +1367,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       const which = testRecallRequest(utterance);
       if (which !== null) return this.lessonReply(session, live, speech, turnId, testAnswers(lesson, which), "");
     }
+    if (waiting && !active) return null;
     if (lessonMode) return { reply: WHICH_TOPIC_SPEECH, tail: "", action: "ASK_QUESTION" };
     if (!active || !lesson) return null;
 
@@ -1264,6 +1391,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       lessonContext: lessonContextForChat(lesson),
     });
 
+    const earlier = answeredEarlier(lesson, utterance);
+    if (earlier) return this.lessonReply(session, live, speech, turnId, earlier, "");
+
     let out: LessonOutcome | null = null;
     switch (lesson.phase) {
       case "hook":
@@ -1279,19 +1409,31 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           else if (cmd === "repeat" || cmd === "example" || cmd === "hint") out = afterAskFirst(lesson, "Okay, here is the idea.");
           else if (isDontKnow(utterance)) out = afterAskFirst(lesson, "No problem, let's find out together.");
           else if (looksLikeSideQuestion(utterance)) return resumeSide();
-          else out = afterAskFirst(lesson, openLead(utterance));
+          else {
+            // The think-first question is the step's check: a right answer now counts.
+            const ask = activeCheck(lesson);
+            const grade = isBareAck(utterance) || !ask.answer
+              ? null
+              : await this.evaluator.grade(ask.answer, utterance, ask.question, { spokenCheck: true });
+            out = grade === "CORRECT" ? afterAskFirstCorrect(lesson) : afterAskFirst(lesson, openLead(utterance));
+          }
           break;
         }
         const check = currentCheck(lesson);
         if (!check) break;
+        const half = yesNoFirst(lesson, utterance, check.question, check.expected);
         if (cmd === "next") out = advance(lesson, `Okay. The answer is: ${bare(check.expected)}.`);
         else if (cmd === "repeat") out = repeatStep(lesson);
         else if (cmd === "example") out = exampleFor(lesson);
         else if (cmd === "hint") out = hintFor(lesson);
         else if (isDontKnow(utterance)) out = afterCheck(lesson, "INCORRECT");
+        else if (half && half !== "WRONG") out = half;
+        else if (!half && isEmptyReply(utterance, check.question)) out = askAgain(lesson);
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else {
-          const grade = await this.evaluator.grade(check.expected, utterance, check.question, { spokenCheck: true });
+          const grade = half
+            ? "INCORRECT"
+            : await this.evaluator.grade(check.expected, withSaid(lesson, utterance, check.question), check.question, { spokenCheck: true });
           if (grade === "NOT_AN_ANSWER") return resumeSide();
           out = afterCheck(lesson, grade === "UNCERTAIN" ? "PARTIALLY_CORRECT" : grade, utterance);
           void this.progress.recordGrade({
@@ -1312,20 +1454,26 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         if (cmd === "next" || isDontKnow(utterance)) out = afterExplainBack(lesson, pts, 0);
         else if (cmd === "repeat") out = repeatStep(lesson);
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
+        else if (isEmptyReply(utterance, lesson.plan.explain_back.prompt)) out = askAgain(lesson);
         else {
           const g = await this.evaluator.gradePoints(lesson.plan.explain_back.prompt, pts, utterance);
+          if (g.notAnswer) return resumeSide();
           out = afterExplainBack(lesson, g.missed, g.covered.length);
         }
         break;
       }
       case "exam": {
         const q = examQuestions(lesson)[lesson.exam];
+        const half = q ? yesNoFirst(lesson, utterance, q.question, q.answer_points.join(" ")) : null;
         if (!q) out = finish(lesson);
         else if (cmd === "next" || isDontKnow(utterance)) out = afterExam(lesson, q.answer_points, 0, { reveal: true });
         else if (cmd === "repeat") out = repeatStep(lesson);
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
+        else if (half) out = half === "WRONG" ? afterExam(lesson, q.answer_points, 0) : half;
+        else if (isEmptyReply(utterance, q.question)) out = askAgain(lesson);
         else {
-          const g = await this.evaluator.gradePoints(q.question, q.answer_points, utterance);
+          const g = await this.evaluator.gradePoints(q.question, q.answer_points, withSaid(lesson, utterance, q.question));
+          if (g.notAnswer) return resumeSide();
           out = afterExam(lesson, g.missed, g.covered.length);
         }
         break;
@@ -1333,6 +1481,156 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
     if (!out) return null;
     return this.lessonReply(session, live, speech, turnId, out, "");
+  }
+
+  /**
+   * The lesson if it comes within LESSON_GRACE_MS (a saved one does); else a card saying how far
+   * it is, while the build goes on in the background and starts the lesson itself when done.
+   */
+  private async openLesson(
+    live: Live | undefined,
+    session: VoiceSession,
+    topicIndex: number,
+    topicTitle: string,
+    signal: AbortSignal | undefined,
+  ): Promise<{ result: LessonBuildResult | null; card: LessonBuildCard }> {
+    if (!live) {
+      const result = await this.rag.buildLesson({ token: session.accessToken, scope: session.scope, topicIndex, signal });
+      const card: LessonBuildCard = {
+        topicIndex, topicTitle, percent: 0, stage: "", readyTopics: result.readyTopics,
+        status: result.retryInSec === undefined ? "failed" : "waiting", retryInSec: result.retryInSec,
+      };
+      return { result, card };
+    }
+    const wait = this.waitForLesson(live, session, topicIndex, topicTitle);
+    let timer: NodeJS.Timeout | undefined;
+    const result = await Promise.race([
+      wait.first,
+      new Promise<null>((done) => {
+        timer = setTimeout(() => done(null), LESSON_GRACE_MS);
+        signal?.addEventListener("abort", () => done(null), { once: true });
+      }),
+    ]);
+    clearTimeout(timer);
+    if (!result) this.showWait(live, wait);
+    return { result, card: this.waitCard(wait) };
+  }
+
+  /** Build a lesson in the background: progress on screen, a new try when the AI is free, then start it. */
+  private waitForLesson(live: Live, session: VoiceSession, topicIndex: number, topicTitle: string): LessonWait {
+    live.lessonWait?.ctl.abort();
+    session.pendingLesson = { topicIndex, topicTitle };
+    void this.memory.save(session);
+    let firstDone: (r: LessonBuildResult | null) => void = () => undefined;
+    const wait: LessonWait = {
+      card: { topicIndex, topicTitle, status: "building", percent: 0, stage: "", readyTopics: [] },
+      retryAt: 0,
+      ctl: new AbortController(),
+      first: new Promise((done) => (firstDone = done)),
+    };
+    live.lessonWait = wait;
+    const { signal } = wait.ctl;
+    const lessonAtPick = session.lesson;
+    const pause = (ms: number) => new Promise<void>((done) => {
+      const t = setTimeout(done, ms);
+      signal.addEventListener("abort", () => (clearTimeout(t), done()), { once: true });
+    });
+
+    const run = async (): Promise<void> => {
+      while (!signal.aborted) {
+        const poll = setInterval(() => {
+          void this.rag.lessonProgress(session.accessToken, session.scope, topicIndex).then((p) => {
+            // A slow answer from before the build ended must not undo "waiting" / "failed".
+            if (!p || signal.aborted || wait.card.status !== "building") return;
+            wait.card = { ...wait.card, ...p, percent: Math.max(p.percent, wait.card.percent) };
+            this.showWait(live, wait);
+          });
+        }, 1500);
+        let result: LessonBuildResult;
+        try {
+          result = await this.rag.buildLesson({ token: session.accessToken, scope: session.scope, topicIndex, signal });
+        } finally {
+          clearInterval(poll);
+        }
+        if (signal.aborted) return;
+        if (result.lesson) {
+          const ready = result.lesson;
+          firstDone(result);
+          // Starting the lesson stops this wait. If the student spoke just then, it is tried again.
+          for (let tries = 0; tries < 3 && !signal.aborted; tries += 1) {
+            // Never talk over the student or an answer. The turn that asked stops this wait itself.
+            do await pause(700);
+            while (!signal.aborted && !this.isQuiet(live));
+            if (signal.aborted) return;
+            const now = session.lesson;
+            if (now && now !== lessonAtPick && !now.paused && now.phase !== "done") {
+              // The student went on with another lesson meanwhile: offer this one, don't cut in.
+              this.stopLessonWait(live, session);
+              live.emit("lesson_progress", { build: { ...wait.card, status: "ready", percent: 100, stage: "" } });
+              return;
+            }
+            voiceLog("lesson_autostart", { sessionId: session.id, topic: topicTitle });
+            await this.enqueueTurn(session.id, async () => {
+              if (signal.aborted) return;
+              await this.runTurn(session.id, `Start topic ${topicIndex + 1}`, Date.now(), {
+                filler: false, synthetic: true, lessonReady: ready,
+              });
+            });
+          }
+          if (!signal.aborted) this.stopLessonWait(live, session);
+          return;
+        }
+        if (result.retryInSec === undefined) {
+          wait.card = { ...wait.card, status: "failed", percent: 0, stage: "", readyTopics: result.readyTopics };
+          this.showWait(live, wait);
+          session.pendingLesson = undefined;
+          live.lessonWait = undefined;
+          firstDone(result);
+          return;
+        }
+        // A few seconds past the limit; long limits are re-checked, they often end early.
+        const delaySec = Math.min(Math.max(result.retryInSec + 3, 10), 900);
+        wait.retryAt = Date.now() + delaySec * 1000;
+        wait.card = { ...wait.card, status: "waiting", percent: 0, stage: "", readyTopics: result.readyTopics };
+        this.showWait(live, wait);
+        firstDone(result);
+        await pause(delaySec * 1000);
+        wait.card = { ...wait.card, status: "building" };
+        if (!signal.aborted) this.showWait(live, wait);
+      }
+    };
+    void run()
+      .catch((err) => this.log.warn(`lesson wait ${err}`))
+      .finally(() => firstDone(null));
+    return wait;
+  }
+
+  private waitCard(wait: LessonWait): LessonBuildCard {
+    return wait.card.status === "waiting"
+      ? { ...wait.card, retryInSec: Math.max(0, Math.round((wait.retryAt - Date.now()) / 1000)) }
+      : wait.card;
+  }
+
+  private showWait(live: Live, wait: LessonWait): void {
+    live.emit("lesson_progress", { build: this.waitCard(wait) });
+  }
+
+  /** The lesson started, or the student chose something else. */
+  private stopLessonWait(live: Live | undefined, session: VoiceSession): void {
+    session.pendingLesson = undefined;
+    live?.lessonWait?.ctl.abort();
+    if (live) live.lessonWait = undefined;
+    live?.emit("lesson_progress", { build: null });
+  }
+
+  /** Nobody is talking and no answer is on its way. */
+  private isQuiet(live: Live): boolean {
+    return (
+      !live.turnActive && !live.speaking && !this.fillerAudible(live) && !live.chunks.length &&
+      // Words still being transcribed; noise that led to no reply is forgotten after a few seconds.
+      !(live.pendingPcm && Date.now() - live.pendingAt < 5000) &&
+      Date.now() - live.lastSpokeAt > 1500
+    );
   }
 
   /** Apply a lesson outcome: new state, card + figures on screen, the words to speak. */
@@ -1357,7 +1655,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       const interactive = out.showFigures && !scene ? currentInteractive(state) : undefined;
       if (scene) {
         // Checked, code-drawn step picture: no lookup needed, same panel as the text tutor.
-        this.emitMathLesson(live, speech, undefined, sceneMathLesson(scene, session.scope.classLevel || ""), "");
+        this.emitMathLesson(live, speech, undefined, sceneMathLesson(scene, session.scope.classLevel || "", state.plan.steps[state.step]?.title || ""), "");
       } else if (interactive) {
         void this.rag
           .topicLessonInteractive({
@@ -1754,6 +2052,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     dialogueAct?: DialogueAct;
     imageIds?: string[];
     lessonContext?: string;
+    /** The lesson question is asked right after: the answer must not end on a question of its own. */
+    dropClosing?: boolean;
     /**
      * True on the plain-question path, where an answer of "I couldn't find
      * this in your chapter" gets swapped for MSG.notInTextbook afterwards.
@@ -1795,6 +2095,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
 
     if (!this.streaming(live)) {
       const result = await this.safeRag(ask, live);
+      if (opts.dropClosing) result.answer = dropClosingQuestion(result.answer);
       const l = opts.live;
       if (l && result.images.length && turnStillActive(signal, speech.turnId, l.turnId)) {
         rememberFigures(session, result.images);
@@ -1812,6 +2113,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     let spoken = 0;
     let said = "";
     let heldBack = false;
+    // A question is kept back until more text follows it: at the very end it is dropped.
+    let question = "";
+    const say = (chunk: string) => {
+      if (!chunk.trim()) return;
+      spoken += 1;
+      said = `${said} ${chunk}`;
+      this.streamSay(live, session, speech, chunk);
+    };
     try {
       const result = await this.rag.askStream(ask, {
         onSentence: (sentence) => {
@@ -1820,9 +2129,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
             heldBack = true;
             return;
           }
-          spoken += 1;
-          said = `${said} ${sentence}`;
-          this.streamSay(live, session, speech, sentence);
+          if (!opts.dropClosing) return say(sentence);
+          const { body, closing } = splitClosingQuestion(`${question} ${sentence}`.trim());
+          say(body);
+          question = closing;
         },
         onReplace: () => {
           // FastAPI rewrote the answer it had already streamed. Nothing spoken
@@ -1847,6 +2157,11 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           this.emitScienceExperiment(live, speech, signal, experiment, cleanAnswer);
         },
       });
+      if (opts.dropClosing) {
+        // The whole reply is one question ("Which word?"): it is the answer, so it is asked.
+        if (spoken === 0 && !heldBack) say(question);
+        result.answer = dropClosingQuestion(result.answer);
+      }
       if (committed && spoken === 0 && !opts.guardNotFound && result.answer) {
         this.streamSay(live, session, speech, result.answer);
       }
@@ -2225,6 +2540,9 @@ export function freshPanel(live: { lastPanelKey?: string }, kind: string, panel:
     (viz.sliders as Array<Record<string, unknown>> | undefined)?.map((s) => s.default) ?? [],
     // A new worked board (formula + steps for this problem) is new content even on the same panel.
     panel.workedSolution ?? null,
+    // Step pictures all share one panel type: without their content, only a lesson's first one was sent.
+    viz.lessonScene ?? null,
+    viz.lessonScene ? (panel.conceptName ?? "") : "",
   ]);
   if (live.lastPanelKey === key) return false;
   live.lastPanelKey = key;
