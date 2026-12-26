@@ -4,6 +4,8 @@ import { describe, it } from "node:test";
 import {
   advance,
   afterCheck,
+  stepChoice,
+  isChapterSummaryRequest,
   afterExam,
   afterExplainBack,
   afterHook,
@@ -155,7 +157,7 @@ describe("lesson flow", () => {
     assert.doesNotMatch(stepSpeech({ ...afterHook(startLesson(plain)!).state!, step: 0 }), /base 7 cm/);
   });
 
-  it("re-teaches once on a wrong answer, then gives the answer and moves on", () => {
+  it("re-teaches once on a wrong answer, then gives the answer and asks whether to move on", () => {
     let s = afterHook(begin()).state!;
     const first = afterCheck(s, "INCORRECT");
     assert.equal(first.state!.step, 0);
@@ -163,9 +165,10 @@ describe("lesson flow", () => {
     assert.match(first.say, /another way\. Simpler explanation 1\. Now try again: Question 1\?/);
     s = first.state!;
     const second = afterCheck(s, "INCORRECT");
-    assert.equal(second.state!.step, 1);
+    assert.deepEqual([second.state!.step, second.state!.phase], [0, "ready"]);
     assert.match(second.say, /The answer is: Answer 1\. Remember: Urbanisation is not only/);
-    assert.match(second.say, /Step 2 of 2/);
+    assert.match(second.say, /Shall we move on to step 2, .*or would you like more examples of this step\?$/);
+    assert.match(advance(second.state!, "Great.").say, /Step 2 of 2/);
     assert.deepEqual(second.state!.weak, [0]);
     assert.equal(second.state!.asked, 1);
     assert.equal(second.state!.correct, 0);
@@ -175,7 +178,9 @@ describe("lesson flow", () => {
     let s = afterHook(begin()).state!;
     s = afterCheck(s, "CORRECT").state!;
     assert.equal(s.correct, 1);
-    const last = afterCheck(s, "CORRECT");
+    assert.equal(s.phase, "ready");
+    s = advance(s, "Great.").state!;
+    const last = advance(afterCheck(s, "CORRECT").state!, "Great.");
     assert.equal(last.state!.phase, "explain_back");
     assert.match(last.say, /whole topic.*Explain the topic in your own words/);
     assert.equal(last.state!.correct, 2);
@@ -514,6 +519,26 @@ describe("tutor review fixes", () => {
     const s = { ...begin(), phase: "check" as const };
     assert.match(afterCheck(s, "INCORRECT").say, /try again:.*Question 1\?/is);
   });
+});
+
+it("reads how students text the next-step choice", () => {
+  const says: [string, string[]][] = [
+    ["next", ["next", "nxt", "k nxt", "ok", "okkk", "kk", "s", "yesss", "ya", "yes pls", "next step", "nxt stp plz", "lets go to next step", "move on", "mov to next", "continue", "got it", "understood", "i undrstood", "ok i understood this well now move to the next step please", "no need", "no more examples", "enough examples, next", "i dont need more examples", "no thanks", "skip", "done sir", "what next?", "👍"]],
+    ["more", ["more", "1 more", "one more plz", "more examples", "more exmples pls", "need more egs", "i want one more example", "can u give me another example?", "gimme 2 more exampls", "example", "yes more", "next example", "anothr one", "some more examples of square numbers", "didnt understand, give more examples", "practice more"]],
+    ["repeat", ["explain again", "expln agn", "i didnt understand", "not clear", "didnt get it", "once more", "repeat", "confused", "no i dont understand"]],
+    ["stop", ["stop", "stop the lesson", "pause"]],
+    ["unclear", ["no", "nope", "wait", "not yet", "hmm"]],
+  ];
+  for (const [want, msgs] of says) for (const m of msgs) assert.equal(stepChoice(m), want, m);
+  for (const m of ["why is 4 a square number?", "what is an example of erosion?", "next topic", "nxt topic", "start topic 3", "go to step 3", "list steps", "summarize the chapter", "photosynthesis", "i have a doubt in this", "Leaves make food"])
+    assert.equal(stepChoice(m), null, m);
+});
+
+it("knows a question about the whole chapter", () => {
+  for (const m of ["Can you summarize the chapters topics present under this chapter?", "summarize this chapter", "sumarize the chaptr plz", "give me a summary of all topics", "chapter summary pls", "what is this chapter about?", "explain the whole chapter"])
+    assert.equal(isChapterSummaryRequest(m), true, m);
+  for (const m of ["summarize topic 2", "summarize", "what is urbanisation?", "start topic 4", "explain square numbers", "in short, cities grew"])
+    assert.equal(isChapterSummaryRequest(m), false, m);
 });
 
 describe("asking for a step again (voice call 2026-12-22)", () => {
