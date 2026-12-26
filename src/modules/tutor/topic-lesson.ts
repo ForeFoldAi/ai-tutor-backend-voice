@@ -100,7 +100,8 @@ export type TopicLessonPayload = {
   figures?: Record<string, RagRelatedImage>;
 };
 
-export type LessonPhase = "hook" | "check" | "explain_back" | "exam" | "done";
+/** "ready": the step's question is settled; waiting for "next step" or "more examples". */
+export type LessonPhase = "hook" | "check" | "ready" | "explain_back" | "exam" | "done";
 export type LessonState = {
   topicIndex: number;
   topicTitle: string;
@@ -154,6 +155,35 @@ export type LessonCard = {
 // Recognising lesson requests and commands
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// How students text: "nxt stp", "1 more exmple plz", "idk"
+// ---------------------------------------------------------------------------
+
+const SHORT_FORMS = new Map<string, string>(
+  Object.entries({
+    you: "u yu", your: "ur", are: "r", please: "pls plz plzz plss plse pleas", next: "nxt nex nextt nxtt nect", step: "stp setp stpe",
+    steps: "stps", example: "eg ex exm exmpl exmple exampl xample examle exaple examp exampel exmaple", examples: "egs exs exmpls exmples xamples examles exmaples exampels",
+    explain: "expln explan xplain exlpain explian expain explane", again: "agn agin agian agen", about: "abt", what: "wat wht wt",
+    how: "hw", dont: "dnt", know: "knw kno", "i dont know": "idk", "dont know": "dunno", understand: "undrstnd undrstand understnd undestand",
+    understood: "undrstood understod undestood", question: "ques qn qstn", answer: "ans answr", topic: "tpc topc topik toipc", topics: "tpcs topcs topiks",
+    chapter: "chap chptr chaptr chapt chaper chpter chapterr", summary: "summry sumary summery smry", summarize: "sumarize summerize summrize sumarise summerise sumrize",
+    thanks: "thx thnx tnx ty", "give me": "gimme gv", "want to": "wanna", can: "cn", more: "mor mre moar", repeat: "repet repeet rpt",
+    continue: "contnue continu contine cntinue", got: "gt", help: "hlp", move: "mov", another: "anthr anothr",
+  }).flatMap(([full, shorts]) => shorts.split(" ").map((w): [string, string] => [w, full])),
+);
+
+/**
+ * The message with texting short forms written out. Only for working out what the student wants:
+ * an answer is always graded as typed.
+ */
+export function studentWords(text: string): string {
+  return (text || "").replace(/[A-Za-z]+/g, (w) => {
+    if (/^[ivx]+$/i.test(w)) return w; // "World War III"
+    const low = w.toLowerCase().replace(/(.)\1{2,}/g, "$1"); // "yesss", "plzzz"
+    return SHORT_FORMS.get(low) ?? (low.length < w.length ? low : w);
+  });
+}
+
 const NUMBER_WORDS =
   "one|two|three|four|five|six|seven|eight|nine|ten|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last";
 const TOPIC_NUMBER = new RegExp(
@@ -167,7 +197,7 @@ const TEACH_LEAD =
 
 /** Utterance that asks to be taught a topic by number, as "next topic", or by a teach verb. */
 export function isTopicRequest(utterance: string): boolean {
-  const t = (utterance || "").trim();
+  const t = studentWords(utterance).trim();
   if (!t || t.length > 160) return false;
   if (NEXT_TOPIC.test(t)) return true;
   if (TOPIC_NUMBER.test(t)) return true;
@@ -176,7 +206,8 @@ export function isTopicRequest(utterance: string): boolean {
 
 /** Only number / next-topic requests: certain to be a topic, so worth an announcement. */
 export function isExplicitTopicRequest(utterance: string): boolean {
-  return NEXT_TOPIC.test(utterance || "") || TOPIC_NUMBER.test(utterance || "");
+  const t = studentWords(utterance);
+  return NEXT_TOPIC.test(t) || TOPIC_NUMBER.test(t);
 }
 
 const PICK_WORDS: Record<string, number> = {
@@ -212,7 +243,7 @@ export type LessonCommand =
   | "roadmap"
   | "jump";
 export function lessonCommand(utterance: string): LessonCommand | null {
-  const t = (utterance || "").toLowerCase().replace(/[^a-z' ]+/g, " ").replace(/\s+/g, " ").trim();
+  const t = studentWords(utterance).toLowerCase().replace(/[^a-z' ]+/g, " ").replace(/\s+/g, " ").trim();
   if (!t) return null;
   if (/^(?:(?:please|ok|okay|can you|could you)\s+)*(?:stop|exit|end|quit|pause|leave)\s+(?:the\s+)?(?:lesson|topic|teaching)\b/.test(t))
     return "stop";
@@ -232,11 +263,129 @@ export function lessonCommand(utterance: string): LessonCommand | null {
     ) || THIS_STEP.test(t) || isLost(t)
   )
     return "repeat";
-  if (/^(?:(?:please|can you|could you)\s+)*(?:give (?:me )?(?:an? |one )?(?:more )?examples?|another example|example(?: please)?|show (?:me )?an example)(?: please)?$/.test(t))
+  if (
+    /^(?:(?:please|can you|could you|i|we|ok|okay|yes|sir|madam)\s+)*(?:(?:give|show|tell|share|need|want)\s+(?:me\s+|us\s+)?)?(?:(?:an?|one|two|three|some|few|more|another|extra|other|new|different)\s+)*examples?(?: please)?$/.test(t)
+  )
     return "example";
   if (/^(?:(?:please|can you|could you)\s+)*(?:give (?:me )?a hint|hint(?: please)?|help me)(?: please)?$/.test(t)) return "hint";
   if (/^(?:(?:please|can you|could you)\s+)*(?:summari[sz]e|give (?:me )?(?:a |the )?summary|recap)(?: please)?/.test(t)) return "summary";
   return null;
+}
+
+/** "Can you summarize the topics of this chapter?": about the whole chapter, never one topic's name. */
+export function isChapterSummaryRequest(utterance: string): boolean {
+  const t = studentWords(utterance).toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!t || t.length > 160 || TOPIC_NUMBER.test(t)) return false;
+  const whole = "(?:chapters?|(?:all|the|these|main|key|chapter|chapters|of) topics)";
+  return (
+    new RegExp(`\\b(?:summari[sz]e|summary|overview|gist|recap|brief)\\b.*\\b${whole}\\b|\\b${whole}\\b.*\\b(?:summary|overview|gist|recap|in brief|in short)\\b`).test(t) ||
+    /\b(?:whole|entire|full|complete) chapter\b/.test(t) ||
+    /\bwhat (?:is|s) (?:this|the) chapter (?:all )?about\b/.test(t)
+  );
+}
+
+export type StepChoice = "next" | "more" | "repeat" | "stop" | "unclear";
+
+const CHOICE_WORDS = new Set(
+  (
+    "a able cant didnt havent all alright also am an and another any are away bit bro but bye can clear cool could did do doing done dont enough every everything " +
+    "example examples explain extra fine finish finished first for forward from few five four get give go going good got great had have help here hmm i if im is it its just kindly know last learn let lets like " +
+    "little lot ma maam madam mam many maybe me miss more move much my need needed nice no nope not nothing now of off oh ok okay okey on once one option or other our part perfect " +
+    "please practice proceed question questions quick ready really right same second see shall should show similar simple sir skip so some start step steps super sure teach teacher tell thank thanks that thats the them then " +
+    "these think this three time to too two um understand understanding understood up us very want was way we well were will with without would yeah yep yes yet you your next continue again repeat ahead both " +
+    "different easier easy k kk new s ya yea yup ys confused wait doubt carry nah done completed complete over"
+  ).split(" "),
+);
+const FUZZY_WORDS = ["example", "examples", "another", "understood", "understand", "continue", "explain", "proceed", "repeat", "practice", "forward", "again", "ready"];
+
+/** One slip away: a letter missed, added, changed, or two swapped. */
+function oneSlip(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i += 1;
+  const ra = a.slice(i);
+  const rb = b.slice(i);
+  return (
+    ra.slice(1) === rb.slice(1) || ra.slice(1) === rb || ra === rb.slice(1) ||
+    (ra.length > 1 && ra[0] === rb[1] && ra[1] === rb[0] && ra.slice(2) === rb.slice(2))
+  );
+}
+
+/**
+ * Reply to "Shall we move to the next step, or would you like more examples?", however it is typed:
+ * "k nxt", "1 more plz", "no need", "didnt get it". "unclear" = about the choice, but not which one;
+ * null = something else (a question, another topic, "go to step 3").
+ */
+export function stepChoice(utterance: string): StepChoice | null {
+  const raw = (utterance || "").trim();
+  if (/^[\s\u{1F44D}\u{1F44C}\u{2705}\u{1F3FB}-\u{1F3FF}\uFE0F]+$/u.test(raw)) return raw ? "next" : null;
+  const expanded = studentWords(raw);
+  const cmd = lessonCommand(expanded);
+  if (cmd === "stop") return "stop";
+  if (cmd === "jump" || cmd === "list_steps" || cmd === "roadmap" || cmd === "summary") return null;
+  if (isExplicitTopicRequest(expanded) || isChapterSummaryRequest(expanded)) return null;
+  const words = expanded
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9 ]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => (CHOICE_WORDS.has(w) || w.length < 5 ? w : FUZZY_WORDS.find((f) => oneSlip(w, f)) ?? w));
+  const t = words.join(" ");
+  if (!t) return null;
+  if (/^(?:please )?(?:stop|pause|bye|break)(?: (?:now|here|it|please|for now|for today|sir|madam))*$/.test(t)) return "stop";
+  const example = /\bexamples?\b/.test(t);
+  // "what is erosion?" is a question; "what next" and "what about one more example" are choices.
+  if (/^(?:(?:but|so|and|ok|okay|yes|no|sir|madam) )*(?:what|whats|why|how|when|where|who|which)\b/.test(t))
+    return /^(?:(?:so|and|ok|okay|yes|sir|madam) )*whats? (?:is )?next$/.test(t) ? "next" : /\bwhat about\b.*\b(?:more|another)\b/.test(t) ? "more" : null;
+  // Other words mean the message says something of its own, unless it plainly asks for examples.
+  const asksExample = /\b(?:more|another|extra|give|show|need|want|other|few|some) (?:me )?(?:\w+ ){0,2}examples?\b/.test(t);
+  if (!asksExample && words.some((w) => !CHOICE_WORDS.has(w) && !/^\d$/.test(w))) return null;
+
+  const lost = /\b(?:not|dont|didnt|did not|cant|havent|no) (?:\w+ ){0,2}?(?:understand|understood|understanding|get|got|clear|know)\b|\bconfused\b/.test(t);
+  const noMore =
+    !lost &&
+    /\b(?:no|not|dont|without|skip) (?:\w+ ){0,3}?(?:more|examples?|another)\b|\bexamples? (?:is |are )?(?:not needed|enough)\b|\bno need\b|\bdont need\b|\benough\b/.test(t);
+  if (noMore) return "next";
+  if (/\b(?:once more|one more time|again|repeat|(?:different|another|easier|easy|simple|other) way)\b/.test(t) && !example) return "repeat";
+  if (example || /\b(?:more|another|extra|practice|both)\b/.test(t)) return "more";
+  if (lost) return "repeat";
+  if (/^(?:the )?second (?:one|option)?$|^option 2$/.test(t.trim())) return "more";
+  if (/^(?:the )?first (?:one|option)?$|^option 1$/.test(t.trim())) return "next";
+  if (/\b(?:not|dont|wait)\b/.test(t)) return "unclear"; // "not yet", "dont go next"
+  if (/\b(?:next|move|proceed|ahead|continue|forward|skip|go|carry on|start|teach|done|completed?|finish(?:ed)?|over|understood|understand|got|clear|ready|yes|ys|yeah|yea|yep|yup|ya|s|ok|okay|okey|k|kk|sure|fine|alright|good|great|nice|cool|super|perfect|right)\b/.test(t))
+    return "next";
+  if (/\b(?:no|nope|nah) (?:thanks|thank you)\b|\bnothing\b/.test(t)) return "next";
+  if (/\b(?:explain|help)\b/.test(t)) return "repeat";
+  if (/\bdoubt\b/.test(t)) return null;
+  return "unclear";
+}
+
+/** "more examples" / "another example": new ones, not the step's own example once again. */
+export function wantsNewExamples(utterance: string): boolean {
+  const t = studentWords(utterance).toLowerCase();
+  return /\bexamples?\b/.test(t) && /\b(?:more|another|extra|other|new|different|[2-9]|two|three|four|five)\b/.test(t);
+}
+
+/**
+ * What the chat is asked for "more examples": the student's own words ("1 more plz") name neither
+ * the step nor what was already shown.
+ */
+export function moreExamplesAsk(s: LessonState, utterance: string): string {
+  const t = studentWords(utterance).toLowerCase();
+  const m = t.match(/\b([1-5]|one|two|three|four|five|another|an)\b/)?.[1] ?? "";
+  const n = /^\d$/.test(m) ? Number(m) : m === "another" || m === "an" ? 1 : PICK_WORDS[m] ?? 2;
+  const step = s.plan.steps[s.step];
+  return [
+    `Give me ${n} more example${n > 1 ? "s" : ""} of "${bare(step.title)}" (${bare(s.topicTitle)}).`,
+    `Use ${n > 1 ? "new situations" : "a new situation"} and new numbers or names, not in our chat so far.`,
+    step.example ? `I have already seen this one, so do not use it: ${step.example}` : "",
+    "Work each one out briefly. I already know the definition, so do not repeat it.",
+    s.phase === "check" ? `Do not give away the answer to this open question: ${activeCheck(s).question}` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 const POLITE = "(?:(?:please|sorry|ok|okay|so|sir|madam|can you|could you|will you|would you|i want you to)\\s+)*";
@@ -253,7 +402,7 @@ const NAMED_STEP_AGAIN = new RegExp(`^${POLITE}${STEP_REF}\\s+(?:again|once more
 const THIS_STEP = new RegExp(`^${POLITE}${STEP_VERB}\\s+(?:the\\s+|this\\s+|that\\s+)?(?:same\\s+)?(?:step|part)${ONCE_MORE}$`);
 
 function stepWords(utterance: string): string {
-  return (utterance || "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+  return studentWords(utterance).toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
 /** "go to step 3" / "jump to part 2" / "explain me the step one" → 0-based step index. */
@@ -289,7 +438,7 @@ function isLost(t: string): boolean {
 
 /** "I don't know" / "no idea": counts as a miss, not as a side question. */
 export function isDontKnow(utterance: string): boolean {
-  const t = (utterance || "").replace(/^\s*(?:(?:sorry|um+|uh+|hmm+|well)\s*[,.]?\s*)+/i, "");
+  const t = studentWords(utterance).replace(/^\s*(?:(?:sorry|um+|uh+|hmm+|well)\s*[,.]?\s*)+/i, "");
   return /^(?:i\s+)?(?:don'?t|do not|dont)\s+know\b|^no\s+idea\b|^(?:i'?m\s+)?not\s+sure\b|^i\s+forgot\b|^i\s+can'?t\s+remember\b/i.test(t);
 }
 
@@ -531,6 +680,7 @@ export function jumpToStep(s: LessonState, stepIndex: number, lead = "Okay, jump
       showFigures: false,
     };
   }
+  if (stepIndex === s.step && s.phase === "ready") return repeatStep(s);
   if (stepIndex === s.step && s.phase === "check") {
     // The step being taught, asked for again: teach it again, keep the score and tries.
     const same: LessonState = { ...s, askFirstPending: false };
@@ -559,7 +709,7 @@ function testContext(s: LessonState): string {
 /** Context string for side-question chat so RAG stays on this topic's plan. */
 /** Questions of the steps already taught: the student may come back to one ("my answer for the expression…"). */
 function earlierChecks(s: LessonState): string {
-  const done = s.plan.steps.slice(0, s.step).filter((st) => st.check?.question);
+  const done = s.plan.steps.slice(0, s.phase === "ready" ? s.step + 1 : s.step).filter((st) => st.check?.question);
   if (!done.length) return "";
   return [
     "EARLIER QUESTIONS (with one right answer each; other right answers are possible):",
@@ -1087,7 +1237,28 @@ export type LessonOutcome = {
   completed?: boolean;
 };
 
-/** Move past the current step (after a right answer or a second miss). */
+/** "Shall we move on to step 2, X, or would you like more examples of this step?" */
+export function readyQuestion(s: LessonState): string {
+  const next = s.plan.steps[s.step + 1];
+  const to = next ? `move on to step ${s.step + 2}, ${bare(next.title)}` : "move on and have you explain the topic in your own words";
+  return `Shall we ${to}, or would you like more examples of this step?`;
+}
+
+/** The step's question is settled: the student decides whether to go on or see more examples. */
+export function stepDone(s: LessonState, lead: string): LessonOutcome {
+  const next: LessonState = { ...s, phase: "ready", attempts: 0, askFirstPending: false, said: undefined };
+  return { state: next, say: join(next, [lead, readyQuestion(next)]), showFigures: false };
+}
+
+/** The reply named neither choice: ask again, more plainly. */
+export function readyAgain(s: LessonState): LessonOutcome {
+  const say = isText(s)
+    ? `No hurry. Type **next** to ${s.plan.steps[s.step + 1] ? `go to step ${s.step + 2}` : "go on"}, **more examples** to see more of this step, or **explain again** if something is not clear.`
+    : `No hurry. Say "next" to go on, "more examples" for more of this step, or "explain again" if something is not clear.`;
+  return { state: s, say, showFigures: false };
+}
+
+/** Move past the current step (the student is ready, or skips it). */
 export function advance(s: LessonState, lead: string): LessonOutcome {
   let next: LessonState = { ...s, step: s.step + 1, attempts: 0, askFirstPending: false };
   if (next.step < s.plan.steps.length) {
@@ -1128,7 +1299,7 @@ export function afterAskFirstCorrect(s: LessonState): LessonOutcome {
   const credited: LessonState = { ...s, askFirstPending: false, asked: s.asked + 1, correct: s.correct + 1 };
   const notes = step ? notesLine(s, "full", step.key_points || []) : "";
   const lead = [`Yes, that's right${expected ? `: ${expected}` : ""}.`, notes].filter(Boolean).join(" ");
-  return advance(credited, lead);
+  return stepDone(credited, lead);
 }
 
 /** The student did not follow the opening question: ask it again, and say a guess is fine. */
@@ -1154,12 +1325,12 @@ export function afterCheck(
   const counted = s.attempts === 0;
   const base: LessonState = { ...s, asked: s.asked + (counted ? 1 : 0) };
   if (grade === "CORRECT") {
-    return advance({ ...base, correct: base.correct + (counted ? 1 : 0) }, praise(base.asked));
+    return stepDone({ ...base, correct: base.correct + (counted ? 1 : 0) }, praise(base.asked));
   }
   const expected = activeCheck(s).answer;
   if (grade === "PARTIALLY_CORRECT") {
     const said = echo(answer);
-    return advance(
+    return stepDone(
       { ...base, correct: base.correct + (counted ? 0.5 : 0) },
       said
         ? `You're on the right track with "${said}". To make it complete: ${bare(expected)}.`
@@ -1185,12 +1356,16 @@ export function afterCheck(
   }
   const weak = s.weak.includes(s.step) ? s.weak : [...s.weak, s.step];
   const fix = step.misconception ? (isText(s) ? ` **Remember:** ${step.misconception}` : ` Remember: ${step.misconception}`) : "";
-  return advance({ ...base, weak }, `That's okay. The answer is: ${bare(expected)}.${fix} We'll revise this at the end.`);
+  return stepDone({ ...base, weak }, `That's okay. The answer is: ${bare(expected)}.${fix} We'll revise this at the end.`);
 }
 
 export function repeatStep(s: LessonState): LessonOutcome {
   if (s.phase === "explain_back") return { state: s, say: s.plan.explain_back.prompt, showFigures: false };
   if (s.phase === "exam") return { state: s, say: examQuestions(s)[s.exam]?.question || "", showFigures: false };
+  if (s.phase === "ready") {
+    const st = s.plan.steps[s.step];
+    return { state: s, say: join(s, ["Sure, let me explain it another way.", st.reteach || st.explain, readyQuestion(s)]), showFigures: true };
+  }
   if (s.askFirstPending) return afterAskFirst(s, "Okay, here is the idea.");
   const step = s.plan.steps[s.step];
   const body = s.attempts > 0 && step.reteach ? step.reteach : step.explain;
@@ -1578,6 +1753,7 @@ export function resumePrompt(s: LessonState): string {
   if (s.phase === "hook") return `Now, back to our topic. ${s.plan.hook}`;
   if (s.phase === "explain_back") return `Now, back to our lesson. ${s.plan.explain_back.prompt}`;
   if (s.phase === "exam") return `Now, back to the test question: ${examQuestions(s)[s.exam]?.question || ""}`;
+  if (s.phase === "ready") return readyQuestion(s);
   if (s.phase === "check") {
     return `Now, back to our lesson question: ${activeCheck(s).question}`;
   }

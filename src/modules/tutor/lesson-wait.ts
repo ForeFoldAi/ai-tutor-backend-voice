@@ -2,6 +2,7 @@
  * A picked topic whose lesson is still being built: what the screen shows and what the tutor says.
  * The build runs in the background (voice.service.ts), so the student can keep talking meanwhile.
  */
+import { studentWords } from "./topic-lesson";
 
 export type LessonBuildStatus = "building" | "waiting" | "failed" | "ready";
 
@@ -89,5 +90,5 @@ const TOPICS_LIST_RE = new RegExp(
 );
 
 export function isTopicsListRequest(utterance: string): boolean {
-  return TOPICS_LIST_RE.test((utterance || "").trim());
+  return TOPICS_LIST_RE.test(studentWords(utterance).trim());
 }

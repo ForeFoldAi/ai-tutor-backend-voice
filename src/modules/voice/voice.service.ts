@@ -69,6 +69,13 @@ import {
   lessonCard,
   lessonCommand,
   lessonContextForChat,
+  isChapterSummaryRequest,
+  isExplicitTopicRequest,
+  studentWords,
+  stepChoice,
+  readyAgain,
+  moreExamplesAsk,
+  wantsNewExamples,
   lessonOpening,
   listStepsOutcome,
   looksLikeSideQuestion,
@@ -915,6 +922,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const recall = isRecallQuestion(utterance);
     /** Lesson question asked again after a side question was answered. */
     let lessonResume = "";
+    /** Asked of the chat instead of the utterance ("one more" does not say of what). */
+    let lessonAsk = "";
     let lessonHandled = false;
 
     try {
@@ -948,6 +957,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           : null;
       if (lessonOut && "resume" in lessonOut) {
         lessonResume = lessonOut.resume;
+        lessonAsk = lessonOut.ask || "";
         (session as VoiceSession & { lessonContext?: string }).lessonContext = lessonOut.lessonContext;
       }
       if (lessonOut && "reply" in lessonOut) {
@@ -959,7 +969,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       } else if (recall) {
         action = "RECALL";
         reply = await this.recall.answer(utterance, history, session.summary, session.studentLog);
-      } else if (dialogueAct && action !== "EVALUATE") {
+      } else if (dialogueAct && action !== "EVALUATE" && !lessonAsk) {
         // LLM-first: closing / ack / intro — skip rewriter + chapter RAG.
         // Not used while EVALUATE is active ("yes" must still be graded).
         action = "ANSWER";
@@ -982,7 +992,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         if (rag.voiceMeta) this.applyVoiceMeta(session, rag.voiceMeta, live);
         checkExpected = rag.voiceMeta?.quiz_expected || "";
         if (!reply) reply = MSG.didntCatch;
-      } else if (action === "START_QUIZ") {
+      } else if (action === "START_QUIZ" && !lessonAsk) {
         // Questions come from this session's transcript only — no chapter retrieval,
         // so no unrelated figures and no out-of-context questions.
         const quiz = await this.questions.quizFromSession(
@@ -1058,7 +1068,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
             .map((t) => t.content)
             .join(" "),
         });
-      } else if (action === "OUT_OF_SCOPE") {
+      } else if (action === "OUT_OF_SCOPE" && !lessonAsk) {
         reply = MSG.outOfScope(session.scope.classLevel, session.scope.subject);
       } else {
         // A multi-question quiz survives a side question; a single check-in or a refusal drops it.
@@ -1069,10 +1079,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           live,
           speech,
           signal,
-          query: utterance,
+          query: lessonAsk || utterance,
           guardNotFound: true,
           dropClosing: !!lessonResume,
-          followup: ragFollowup,
+          followup: lessonAsk ? "none" : ragFollowup,
           imageIds: opts.imageIds,
         });
         ragMs = rag.ms;
@@ -1262,7 +1272,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     lessonReady?: TopicLessonPayload,
   ): Promise<
     | { reply: string; tail: string; action: TutorAction }
-    | { resume: string; lessonContext: string }
+    | { resume: string; lessonContext: string; ask?: string }
     | null
   > {
     // Normal reply toggle: no lesson starts or runs; a paused one waits for the switch back.
@@ -1284,7 +1294,11 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (isTopicRequest(utterance) && startsOver(utterance)) session.lessonPlace = undefined;
 
     // "Can you list out the topics?" is answered with the list, not read as a question about one.
-    if (!active && !lessonReady && isTopicsListRequest(utterance)) return null;
+    // So is "summarize this chapter"; in a lesson, its question is asked again afterwards.
+    if (!lessonReady && (isTopicsListRequest(utterance) || isChapterSummaryRequest(utterance)) && !isExplicitTopicRequest(utterance))
+      return active && lesson ? { resume: resumePrompt(lesson), lessonContext: lessonContextForChat(lesson) } : null;
+    // "Next step or more examples?" was asked: read the reply before anything else can claim it.
+    const choice = active && lesson?.phase === "ready" ? stepChoice(utterance) : null;
 
     const waiting = lessonReady ? undefined : live?.lessonWait;
     if (waiting && !active && !isTopicRequest(utterance) && isWaitingRemark(utterance)) {
@@ -1310,12 +1324,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
 
     const lessonMode = session.replyMode === "lesson" && !active;
-    if ((isTopicRequest(utterance) && !(active && isStepRequest(utterance))) || lessonMode) {
+    if ((!choice && isTopicRequest(utterance) && !(active && isStepRequest(utterance))) || lessonMode) {
       // Lesson mode: an ordinary question ("what is urbanisation?") opens the topic that teaches it.
       const resolved = lessonReady ?? await this.rag.topicLesson({
         token: session.accessToken,
         scope: session.scope,
-        topicRef: utterance,
+        topicRef: studentWords(utterance),
         currentIndex: lesson?.topicIndex,
         resolveOnly: true,
         // While a picked lesson is being built, a question is just answered: it must not
@@ -1372,7 +1386,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (!active || !lesson) return null;
 
     const cmd = lessonCommand(utterance);
-    if (cmd === "stop") {
+    if (cmd === "stop" || choice === "stop") {
       session.lesson = { ...lesson, paused: true };
       live?.emit("lesson_step", { turnId, card: null });
       const say = `Okay, we'll pause here. You were on step ${lesson.step + 1} of topic ${lesson.topicIndex + 1}. Say "continue topic ${lesson.topicIndex + 1}" whenever you want to carry on.`;
@@ -1390,6 +1404,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       resume: resumePrompt(lesson),
       lessonContext: lessonContextForChat(lesson),
     });
+
+    const moreExamples = () => ({ ...resumeSide(), ask: moreExamplesAsk(lesson, utterance) });
+    // "summarize": the chat sums up the step, it is not an answer.
+    if (cmd === "summary" && (lesson.phase === "check" || lesson.phase === "ready")) return resumeSide();
 
     const earlier = answeredEarlier(lesson, utterance);
     if (earlier) return this.lessonReply(session, live, speech, turnId, earlier, "");
@@ -1424,6 +1442,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         const half = yesNoFirst(lesson, utterance, check.question, check.expected);
         if (cmd === "next") out = advance(lesson, `Okay. The answer is: ${bare(check.expected)}.`);
         else if (cmd === "repeat") out = repeatStep(lesson);
+        else if (cmd === "example" && wantsNewExamples(utterance)) return moreExamples();
         else if (cmd === "example") out = exampleFor(lesson);
         else if (cmd === "hint") out = hintFor(lesson);
         else if (isDontKnow(utterance)) out = afterCheck(lesson, "INCORRECT");
@@ -1449,6 +1468,13 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         }
         break;
       }
+      case "ready":
+        if (choice === "next") out = advance(lesson, "Great, let's go on.");
+        else if (choice === "more") return moreExamples();
+        else if (choice === "repeat") out = repeatStep(lesson);
+        else if (choice === "unclear") out = readyAgain(lesson);
+        else return resumeSide(); // a question or remark of its own: answered, then asked again
+        break;
       case "explain_back": {
         const pts = lesson.plan.explain_back.points;
         if (cmd === "next" || isDontKnow(utterance)) out = afterExplainBack(lesson, pts, 0);
