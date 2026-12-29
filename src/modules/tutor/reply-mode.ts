@@ -11,6 +11,6 @@ export function normalizeReplyMode(raw: unknown): ReplyMode | undefined {
   return v === "normal" || v === "lesson" ? v : undefined;
 }
 
-/** Said when lesson mode cannot tell which topic a question is about; "3" then picks topic 3. */
+/** Said when the topic named is not in this chapter ("start topic 50"); "3" then picks topic 3. */
 export const WHICH_TOPIC_SPEECH =
   "I couldn't match that to a topic in this chapter. Which topic should we start with? Say a topic number, like topic 1, or its name.";

@@ -247,6 +247,7 @@ export function lessonCommand(utterance: string): LessonCommand | null {
   if (!t) return null;
   if (/^(?:(?:please|ok|okay|can you|could you)\s+)*(?:stop|exit|end|quit|pause|leave)\s+(?:the\s+)?(?:lesson|topic|teaching)\b/.test(t))
     return "stop";
+  if (/^(?:(?:ok|okay|thanks|thank you)\s+)*(?:good ?bye|bye(?: bye)?|see you(?: later| tomorrow| soon)?|good night)(?: (?:sir|madam|mam|teacher|tutor))?$/.test(t)) return "stop";
   if (
     /^(?:(?:please|ok|okay|can you|could you)\s+)*(?:list(?:\s+all)?(?:\s+the)?\s+(?:steps|parts|roadmap)|(?:show|what(?:\s+are|\s+is))(?:\s+the)?\s+(?:steps|parts|roadmap)|roadmap)(?:\s+please)?$/.test(
       t,
@@ -282,6 +283,38 @@ export function isChapterSummaryRequest(utterance: string): boolean {
     /\b(?:whole|entire|full|complete) chapter\b/.test(t) ||
     /\bwhat (?:is|s) (?:this|the) chapter (?:all )?about\b/.test(t)
   );
+}
+
+const SMALL_TALK = new RegExp(
+  "^(?:(?:ok|okay|so|hey|hi+|hello|helo|sir|madam|mam|teacher|tutor|bro|please|good (?:morning|afternoon|evening)) )*(?:" +
+    [
+      "hey|hi+|hello|helo|good (?:morning|afternoon|evening)|namaste",
+      "(?:can|could|do|did|are) you (?:able to )?(?:hear|hearing|listen|listening|see|seeing)(?: to)?(?: me| my voice| us)?",
+      "(?:am i|is my voice|is my mic|is my audio) (?:audible|clear|working|ok|okay)|(?:mic|audio|sound) (?:check|test)(?:ing)?|testing",
+      "(?:are )?you (?:still )?there|(?:is )?any(?:one|body) there",
+      "how (?:are|r) you(?: doing)?|how is it going|hows it going|how do you do|how was your day|what(?: a|')?re you doing|whats up|what is up|wassup|sup",
+      "who (?:are|made|created|built) you|what(?: is|s) your name|your name|are you (?:a |an )?(?:robot|human|real|ai|bot|teacher|person|computer)|how old are you|where are you from|what can you do|how can you help(?: me)?",
+      "(?:thanks|thank you)(?: so much| a lot| very much)?|(?:nice|glad) to meet you|i (?:like|love) you|you are (?:very |so |really )?(?:good|great|nice|smart|funny|cool|awesome|the best)|sorry",
+      "(?:can you )?(?:tell|say)(?: me| us)? (?:a |one |another |some )?(?:joke|jokes|story|riddle)(?: to me)?|sing (?:a |me a )?song",
+      "i(?: a)?m (?:very |so |really |feeling |a bit |not )*(?:bored|tired|sleepy|hungry|sad|happy|fine|good|great|sick|ill|well|stressed|scared|nervous|excited|back|here)|(?:its |this is )?(?:very |so )?boring",
+    ].join("|") +
+    ")(?: (?:sir|madam|mam|teacher|tutor|bro|today|now|properly|clearly|please|ok|okay|thanks|thank you|and you))*$",
+);
+
+/** "can you hear me?", "how are you", "tell me a joke": talk, not a topic to teach nor an answer to mark. */
+export function isSmallTalk(utterance: string): boolean {
+  const t = studentWords(utterance)
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9 ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return SMALL_TALK.test(t);
+}
+
+/** Small talk in the middle of a lesson; "hello" can be the answer when the question is about greetings. */
+export function isLessonSmallTalk(s: LessonState, utterance: string): boolean {
+  return isSmallTalk(utterance) && !/\b(?:greet|greeting|hello|thank|polite|say to|feel|feeling)\w*\b/i.test(resumePrompt(s));
 }
 
 export type StepChoice = "next" | "more" | "repeat" | "stop" | "unclear";
