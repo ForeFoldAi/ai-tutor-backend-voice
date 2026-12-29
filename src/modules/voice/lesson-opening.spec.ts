@@ -169,7 +169,9 @@ describe("opening a lesson by voice", () => {
   it("'list out the topics' lists them; it does not open topic 1", async () => {
     const { say } = setup(async (i) => ({ lesson: lesson(i), readyTopics: [] }));
     assert.equal(await say("Can you list out the topics?"), null);
-    assert.equal((await say("okay"))!.reply, WHICH_TOPIC_SPEECH);
+    // The chat answers ordinary talk and questions no topic teaches; only a wrong topic number is asked again.
+    for (const t of ["okay", "can you hear me?", "who is the prime minister of India?"]) assert.equal(await say(t), null, t);
+    assert.equal((await say("start the tenth topic"))!.reply, WHICH_TOPIC_SPEECH);
   });
 });
 

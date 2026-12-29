@@ -70,6 +70,8 @@ import {
   lessonCommand,
   lessonContextForChat,
   isChapterSummaryRequest,
+  isSmallTalk,
+  isLessonSmallTalk,
   isExplicitTopicRequest,
   studentWords,
   stepChoice,
@@ -1297,6 +1299,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     // So is "summarize this chapter"; in a lesson, its question is asked again afterwards.
     if (!lessonReady && (isTopicsListRequest(utterance) || isChapterSummaryRequest(utterance)) && !isExplicitTopicRequest(utterance))
       return active && lesson ? { resume: resumePrompt(lesson), lessonContext: lessonContextForChat(lesson) } : null;
+    // "can you hear me?" / "how are you": the chat answers, and an open lesson question is asked again.
+    if (!lessonReady && (active && lesson ? isLessonSmallTalk(lesson, utterance) : isSmallTalk(utterance)))
+      return active && lesson ? { resume: resumePrompt(lesson), lessonContext: lessonContextForChat(lesson) } : null;
     // "Next step or more examples?" was asked: read the reply before anything else can claim it.
     const choice = active && lesson?.phase === "ready" ? stepChoice(utterance) : null;
 
@@ -1382,7 +1387,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (which !== null) return this.lessonReply(session, live, speech, turnId, testAnswers(lesson, which), "");
     }
     if (waiting && !active) return null;
-    if (lessonMode) return { reply: WHICH_TOPIC_SPEECH, tail: "", action: "ASK_QUESTION" };
+    // No topic of this chapter teaches it ("who is the prime minister?"): the chat answers it.
+    if (lessonMode && isExplicitTopicRequest(utterance)) return { reply: WHICH_TOPIC_SPEECH, tail: "", action: "ASK_QUESTION" };
     if (!active || !lesson) return null;
 
     const cmd = lessonCommand(utterance);

@@ -6,6 +6,7 @@ import {
   afterCheck,
   stepChoice,
   isChapterSummaryRequest,
+  isSmallTalk,
   afterExam,
   afterExplainBack,
   afterHook,
@@ -532,6 +533,14 @@ it("reads how students text the next-step choice", () => {
   for (const [want, msgs] of says) for (const m of msgs) assert.equal(stepChoice(m), want, m);
   for (const m of ["why is 4 a square number?", "what is an example of erosion?", "next topic", "nxt topic", "start topic 3", "go to step 3", "list steps", "summarize the chapter", "photosynthesis", "i have a doubt in this", "Leaves make food"])
     assert.equal(stepChoice(m), null, m);
+});
+
+it("knows small talk from questions and answers", () => {
+  for (const m of ["can you hear me?", "can u hear me", "hello", "hi sir", "hiii", "are you there?", "how are you?", "who are you", "what's your name?", "thx", "thank you so much", "tell me a joke", "i'm bored", "good morning teacher", "am i audible"])
+    assert.equal(isSmallTalk(m), true, m);
+  for (const m of ["what is urbanisation?", "how are you able to find the area?", "hello world is a program", "can you hear sound in space?", "start topic 2", "yes", "Leaves", "who made the constitution?", "tell me the story of Birsa Munda"])
+    assert.equal(isSmallTalk(m), false, m);
+  assert.equal(lessonCommand("bye"), "stop");
 });
 
 it("knows a question about the whole chapter", () => {
