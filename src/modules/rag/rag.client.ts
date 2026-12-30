@@ -2,7 +2,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { config } from "../../config";
 import { SentenceStream } from "../../audio/sentences";
 import { ChatTurn, NestFollowupIntent, RagRelatedImage, RagVoiceMeta, SessionScope } from "../tutor/interfaces";
-import type { TopicLessonPayload } from "../tutor/topic-lesson";
+import type { TeachAgain, TopicLessonPayload } from "../tutor/topic-lesson";
 
 export type RagResult = {
   answer: string;
@@ -444,6 +444,60 @@ export class RagClient {
       return (await res.json()) as LessonReply;
     } catch (err) {
       if (!opts.signal?.aborted) this.log.warn(`topic-lesson ${err}`);
+      return null;
+    }
+  }
+
+  /**
+   * Mark a lesson answer with the backend's checker, the same one text chat uses (POST
+   * /auth/topic-lesson/grade). Null when it cannot be reached.
+   */
+  async gradeLesson(
+    token: string,
+    body: { question: string; answer: string; expected?: string; lesson?: string; points?: string[] },
+    signal?: AbortSignal,
+  ): Promise<{ grade?: string; why?: string; covered?: number[]; not_answer?: boolean } | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson/grade`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([AbortSignal.timeout(8000), ...(signal ? [signal] : [])]),
+      });
+      if (!res.ok) {
+        this.log.warn(`topic-lesson grade http ${res.status}`);
+        return null;
+      }
+      return (await res.json()) as { grade?: string; why?: string; covered?: number[]; not_answer?: boolean };
+    } catch (err) {
+      if (!signal?.aborted) this.log.warn(`topic-lesson grade ${err}`);
+      return null;
+    }
+  }
+
+  /**
+   * After two wrong answers: the idea taught another way with a new question (POST
+   * /auth/topic-lesson/again). Null when there is none in time: the lesson then gives the answer.
+   */
+  async teachAgain(
+    token: string,
+    scope: SessionScope,
+    body: { question: string; expected: string; answer: string; lesson: string },
+    signal?: AbortSignal,
+  ): Promise<TeachAgain | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson/again`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...body, class_level: scope.classLevel }),
+        // The student is waiting in silence: a few seconds at most.
+        signal: AbortSignal.any([AbortSignal.timeout(6000), ...(signal ? [signal] : [])]),
+      });
+      if (!res.ok) return null;
+      const r = (await res.json()) as Partial<TeachAgain>;
+      return r.explain && r.question && r.answer ? { explain: r.explain, question: r.question, answer: r.answer } : null;
+    } catch (err) {
+      if (!signal?.aborted) this.log.warn(`topic-lesson again ${err}`);
       return null;
     }
   }

@@ -18,7 +18,7 @@ import { appendStudentLog } from "../conversation/conversation-memory.service";
 import { ProgressService } from "../progress/progress.service";
 import { type LessonBuildResult, RagClient, RagAuthError, RagResult, mergeImages } from "../rag/rag.client";
 import type { QuizItem, RagRelatedImage } from "../tutor/interfaces";
-import { AnswerEvaluatorService } from "../tutor/answer-evaluator.service";
+import { AnswerEvaluatorService, gradeNumeric } from "../tutor/answer-evaluator.service";
 import { nextDifficulty } from "../tutor/difficulty-manager.service";
 import { QuestionGeneratorService } from "../tutor/question-generator.service";
 import {
@@ -100,6 +100,8 @@ import {
   yesNoFirst,
   startLesson,
   stepFigures,
+  taughtText,
+  endsWithQuestion,
   stepSpeech,
   type LessonOutcome,
   type LessonState,
@@ -107,6 +109,8 @@ import {
   testRecallRequest,
   hookAgain,
   topicPick,
+  markWeak,
+  type TeachAgain,
 } from "../tutor/topic-lesson";
 import { AnswerGrade, ChatTurn, SessionScope, TutorAction } from "../tutor/interfaces";
 import {
@@ -1263,6 +1267,48 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
    * One turn of topic lesson mode, or null when this turn is not part of a lesson.
    * {resume} = answer the side question normally, then ask the lesson question again.
    */
+  /**
+   * Mark a lesson answer. A plain number is compared by code; everything else goes to the backend's
+   * checker (the one text chat uses). Voice's own small model once passed "Person 2 opens all
+   * lockers" for "Toggles every 2nd locker", so it is only the backup. UNCERTAIN = not checked.
+   */
+  private async markCheck(
+    session: VoiceSession,
+    check: { question: string; expected: string },
+    answer: string,
+    lesson: string,
+    signal?: AbortSignal,
+  ): Promise<{ grade: AnswerGrade; why: string }> {
+    const exact = gradeNumeric(check.expected, answer, check.question);
+    if (exact && exact !== "INCORRECT") return { grade: exact, why: "" };
+    const r = await this.rag.gradeLesson(session.accessToken, { ...check, answer, lesson }, signal);
+    // A wrong number stays wrong; the backend only adds what went wrong in the working.
+    if (exact) return { grade: exact, why: r?.grade === "INCORRECT" ? r.why || "" : "" };
+    if (r?.grade && r.grade !== "UNCERTAIN") return { grade: r.grade as AnswerGrade, why: r.why || "" };
+    return { grade: await this.evaluator.grade(check.expected, answer, check.question, { spokenCheck: true, lesson }), why: "" };
+  }
+
+  /** A second wrong answer: the idea taught another way with a new question. Null = give the answer. */
+  private async teachAgain(session: VoiceSession, s: LessonState, answer: string, signal?: AbortSignal): Promise<TeachAgain | null> {
+    if (s.attempts !== 1) return null;
+    const check = activeCheck(s);
+    return this.rag.teachAgain(
+      session.accessToken, session.scope, { question: check.question, expected: check.answer, answer, lesson: taughtText(s) }, signal,
+    );
+  }
+
+  /** Points covered by an explain-back or test answer: the backend's checker, then voice's own. */
+  private async markPoints(session: VoiceSession, question: string, points: string[], answer: string, signal?: AbortSignal) {
+    const r = points.length ? await this.rag.gradeLesson(session.accessToken, { question, points, answer }, signal) : null;
+    if (!Array.isArray(r?.covered)) return this.evaluator.gradePoints(question, points, answer);
+    const covered = r.covered;
+    return {
+      covered,
+      missed: points.filter((_, i) => !covered.includes(i)),
+      notAnswer: !covered.length && (!!r.not_answer || endsWithQuestion(answer)),
+    };
+  }
+
   private async lessonTurn(
     session: VoiceSession,
     utterance: string,
@@ -1438,7 +1484,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
             const ask = activeCheck(lesson);
             const grade = isBareAck(utterance) || !ask.answer
               ? null
-              : await this.evaluator.grade(ask.answer, utterance, ask.question, { spokenCheck: true });
+              : (await this.markCheck(session, { question: ask.question, expected: ask.answer }, utterance, taughtText(lesson), signal)).grade;
             out = grade === "CORRECT" ? afterAskFirstCorrect(lesson) : afterAskFirst(lesson, openLead(utterance));
           }
           break;
@@ -1446,28 +1492,32 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         const check = currentCheck(lesson);
         if (!check) break;
         const half = yesNoFirst(lesson, utterance, check.question, check.expected);
-        if (cmd === "next") out = advance(lesson, `Okay. The answer is: ${bare(check.expected)}.`);
+        if (cmd === "next") out = advance(markWeak(lesson), `Okay. The answer is: ${bare(check.expected)}.`);
         else if (cmd === "repeat") out = repeatStep(lesson);
         else if (cmd === "example" && wantsNewExamples(utterance)) return moreExamples();
         else if (cmd === "example") out = exampleFor(lesson);
         else if (cmd === "hint") out = hintFor(lesson);
-        else if (isDontKnow(utterance)) out = afterCheck(lesson, "INCORRECT");
+        else if (isDontKnow(utterance)) out = afterCheck(lesson, "INCORRECT", undefined, { again: await this.teachAgain(session, lesson, "", signal) });
         else if (half && half !== "WRONG") out = half;
         else if (!half && isEmptyReply(utterance, check.question)) out = askAgain(lesson);
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else {
-          const grade = half
-            ? "INCORRECT"
-            : await this.evaluator.grade(check.expected, withSaid(lesson, utterance, check.question), check.question, { spokenCheck: true });
+          const { grade, why } = half
+            ? { grade: "INCORRECT" as AnswerGrade, why: "" }
+            : await this.markCheck(session, check, withSaid(lesson, utterance, check.question), taughtText(lesson), signal);
           if (grade === "NOT_AN_ANSWER") return resumeSide();
-          out = afterCheck(lesson, grade === "UNCERTAIN" ? "PARTIALLY_CORRECT" : grade, utterance);
-          void this.progress.recordGrade({
+          out = afterCheck(lesson, grade, utterance, {
+            why,
+            again: grade === "INCORRECT" ? await this.teachAgain(session, lesson, utterance, signal) : null,
+          });
+          // Not checked = nothing learned about the student: it leaves no mark on their progress.
+          if (grade !== "UNCERTAIN") void this.progress.recordGrade({
             studentId: session.studentId,
             classLevel: session.scope.classLevel,
             subject: session.scope.subject,
             chapter: session.scope.chapterNames[0] || "",
             topic: `${lesson.topicTitle}: ${lesson.plan.steps[lesson.step]?.title || ""}`,
-            grade: grade === "UNCERTAIN" ? "PARTIALLY_CORRECT" : grade,
+            grade,
             difficulty: session.tutor.difficulty,
             sessionId: session.id,
           });
@@ -1488,7 +1538,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else if (isEmptyReply(utterance, lesson.plan.explain_back.prompt)) out = askAgain(lesson);
         else {
-          const g = await this.evaluator.gradePoints(lesson.plan.explain_back.prompt, pts, utterance);
+          const g = await this.markPoints(session, lesson.plan.explain_back.prompt, pts, utterance, signal);
           if (g.notAnswer) return resumeSide();
           out = afterExplainBack(lesson, g.missed, g.covered.length);
         }
@@ -1503,8 +1553,16 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else if (half) out = half === "WRONG" ? afterExam(lesson, q.answer_points, 0) : half;
         else if (isEmptyReply(utterance, q.question)) out = askAgain(lesson);
-        else {
-          const g = await this.evaluator.gradePoints(q.question, q.answer_points, withSaid(lesson, utterance, q.question));
+        else if (q.step !== undefined) {
+          // A weak step asked again: checked against what that step taught, like the first time.
+          const { grade, why } = await this.markCheck(
+            session, { question: q.question, expected: q.answer_points[0] }, withSaid(lesson, utterance, q.question), taughtText({ ...lesson, step: q.step }), signal,
+          );
+          if (grade === "NOT_AN_ANSWER") return resumeSide();
+          const right = grade === "CORRECT" || grade === "PARTIALLY_CORRECT";
+          out = afterExam(lesson, grade === "CORRECT" ? [] : q.answer_points, right ? 1 : 0, { why, reveal: grade === "UNCERTAIN", unchecked: grade === "UNCERTAIN" });
+        } else {
+          const g = await this.markPoints(session, q.question, q.answer_points, withSaid(lesson, utterance, q.question), signal);
           if (g.notAnswer) return resumeSide();
           out = afterExam(lesson, g.missed, g.covered.length);
         }

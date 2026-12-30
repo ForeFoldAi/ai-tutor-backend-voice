@@ -61,7 +61,9 @@ test("never reads part of a bigger expression as a plain sum", () => {
 test("a number read back from the question is not a wrong numeric claim (live voice test 2026-12-21)", () => {
   const q = "Why does locker 6 end up closed?";
   assert.equal(gradeNumeric("It has 4 factors (even number)", "Because 6 has an even number of factors.", q), null);
-  assert.equal(gradeNumeric("It has 4 factors (even number)", "It has 4 factors.", q), "CORRECT");
-  assert.equal(gradeNumeric("It has 4 factors (even number)", "It has 3 factors.", q), "INCORRECT");
+  // A sentence is judged by its words, right or wrong: sharing its number once passed a wrong answer.
+  assert.equal(gradeNumeric("It has 4 factors (even number)", "It has 4 factors.", q), null);
+  assert.equal(gradeNumeric("4", "It has 4 factors.", "How many factors does 6 have?"), "CORRECT");
+  assert.equal(gradeNumeric("4", "It has 3 factors.", "How many factors does 6 have?"), "INCORRECT");
   assert.equal(gradeNumeric("6", "3", "What is 3 + 3?"), "INCORRECT");
 });

@@ -18,6 +18,19 @@ const GRADING_RULES =
   "NOT_AN_ANSWER when the student is not attempting this question at all: a statement about a different topic, " +
   "a new question, a complaint, or a request. UNCERTAIN only when the reply is too garbled to judge.";
 
+/** Same rules as _CHECK_SYSTEM in the backend's topic_lesson.py. */
+const LESSON_CHECK_RULES = `You check a school student's answer to a question asked right after a short lesson.
+Work in this order:
+1. says: what the student's words claim, in a few words.
+2. conflict: true when that claim goes against the lesson or the expected answer (opens / closes, more / less, all / some, a wrong number, name or reason), else false.
+3. grade:
+- INCORRECT: a real try that is wrong. Whenever conflict is true, the grade is INCORRECT, even if many words match the expected answer.
+- CORRECT: it gives the key idea of the expected answer and is true in the lesson. Simple or broken English, short words and spelling slips are fine. Do not ask for every detail. A true answer to the question that the lesson supports is also CORRECT, even if worded differently from the expected answer.
+- PARTIALLY_CORRECT: true, but a needed part of the idea is missing.
+- NOT_AN_ANSWER: a new question, a request or a remark, not a try at this question.
+The same words as the expected answer do not make it right: judge what the student is claiming.
+JSON only: {"says":"...","conflict":true or false,"grade":"..."}`;
+
 export function tokenSet(s: string): Set<string> {
   return new Set(
     s
@@ -123,6 +136,9 @@ export function gradeNumeric(expected: string, student: string, question = ""): 
   const e = numbersIn(expected);
   const said = numbersIn(student);
   if (e.length !== 1 || !said.length) return null;
+  // "Toggles every 2nd locker" is a sentence, not a number: "Person 2 opens all lockers" has the same
+  // 2 and was told "exactly right" (live chat 2026-12-29). What the words say has to be judged.
+  if (isSentence(expected)) return null;
   // "14. We get 14 when we add 4 + 5 + 6" — the 4, 5, 6 are the question read back, not the answer.
   const operands = numbersIn(question);
   const left = [...said];
@@ -160,6 +176,17 @@ export function gradeNumeric(expected: string, student: string, question = ""): 
   return "INCORRECT";
 }
 
+/** Two or more real words besides the number and its unit: "It has 4 factors, so it closes". */
+function isSentence(expected: string): boolean {
+  const words = (expected || "").toLowerCase().match(/[a-z]{3,}/g) || [];
+  return words.filter((w) => !(w in UNITS) && !NUMBER_ANSWER_WORDS.has(w)).length >= 2;
+}
+const NUMBER_ANSWER_WORDS = new Set(
+  ("the and are was answer result total sum value equals equal about hundred thousand lakh crore million power squared cubed square cubic " +
+    "metre metres meter meters centimetre centimetres kilometre kilometres gram grams kilogram kilograms litre litres second seconds minute " +
+    "minutes hour hours rupee rupees degree degrees percent per units unit times because").split(" "),
+);
+
 const POWER_OP = /\^|\*\*|\bto the power\b|\braised to\b|\bsquared\b|\bcubed\b/gi;
 
 /** How many power operations a question has; two or more makes it an exponent-law question. */
@@ -191,11 +218,12 @@ export class AnswerEvaluatorService {
     expected: string,
     student: string,
     question: string,
-    opts: { spokenCheck?: boolean } = {},
+    opts: { spokenCheck?: boolean; lesson?: string } = {},
   ): Promise<AnswerGrade> {
     const exact = gradeNumeric(expected, student, question);
     if (exact) return exact;
-    const fallback = opts.spokenCheck && pointCovered(expected, student) ? "CORRECT" : gradeByOverlap(expected, student);
+    if (opts.spokenCheck) return this.gradeLessonCheck(expected, student, question, opts.lesson || "");
+    const fallback = gradeByOverlap(expected, student);
     try {
       const raw = await this.llm.complete(
         [
@@ -204,9 +232,6 @@ export class AnswerEvaluatorService {
             content:
               "Classify the student reply to the question as CORRECT, PARTIALLY_CORRECT, INCORRECT, NOT_AN_ANSWER or UNCERTAIN. " +
               GRADING_RULES +
-              (opts.spokenCheck
-                ? " This is a quick spoken check right after a lesson: the reply is CORRECT when it states the key idea of the expected answer, even in a few simple words; do not require every detail or the exact terms."
-                : "") +
               (isOpenAsk(question) ? " The expected answer is only one example: any reply that fits the question is CORRECT." : "") +
               ' If no expected answer is given, judge from the question itself. JSON only: {"grade":"..."}',
           },
@@ -220,6 +245,33 @@ export class AnswerEvaluatorService {
       return (raw.match(GRADES)?.[0] as AnswerGrade) || fallback;
     } catch {
       return fallback;
+    }
+  }
+
+  /**
+   * A lesson question, when the backend's checker cannot be reached. Shared words cannot tell
+   * "opens" from "closes", so without a model reply the answer is UNCERTAIN, never praised.
+   */
+  private async gradeLessonCheck(expected: string, student: string, question: string, lesson: string): Promise<AnswerGrade> {
+    try {
+      const raw = await this.llm.complete(
+        [
+          { role: "system", content: LESSON_CHECK_RULES },
+          {
+            role: "user",
+            content:
+              (lesson ? `Lesson: ${lesson}\n` : "") +
+              `Question: ${question}\nExpected: ${expected || "(not given)"}\nStudent: ${student}` +
+              (isOpenAsk(question) ? "\nThe expected answer is only one example: any answer that fits the question is CORRECT." : ""),
+          },
+        ],
+        200,
+        { timeoutMs: 6000 },
+      );
+      const grade = (raw.match(/"grade"\s*:\s*"?([A-Z_]+)/)?.[1]?.match(GRADES)?.[0] as AnswerGrade) || "UNCERTAIN";
+      return /"conflict"\s*:\s*true/i.test(raw) && /^(?:PARTIALLY_)?CORRECT$/.test(grade) ? "INCORRECT" : grade;
+    } catch {
+      return "UNCERTAIN";
     }
   }
 

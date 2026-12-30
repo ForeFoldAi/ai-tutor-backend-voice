@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { AnswerEvaluatorService } from "./answer-evaluator.service";
+import { AnswerEvaluatorService, gradeNumeric } from "./answer-evaluator.service";
 import { describe, it } from "node:test";
 import {
   advance,
@@ -34,6 +34,8 @@ import {
   activeCheck,
   resumePrompt,
   startLesson,
+  classReady,
+  markWeak,
   stepFigures,
   stepSpeech,
   testAnswers,
@@ -187,27 +189,30 @@ describe("lesson flow", () => {
     assert.equal(last.state!.correct, 2);
   });
 
-  it("asks the three shortest test questions, then finishes with summary and next topic", () => {
+  it("asks up to five class questions, shortest first, then finishes with summary and next topic", () => {
     let s: LessonState = { ...begin(), phase: "explain_back", step: 1 };
     const eb = afterExplainBack(s, ["P2"], 1);
     assert.match(eb.say, /1 of the 2 main ideas\. You also need: P2.*Question 1, for 1 mark: Define urbanisation\./);
     s = eb.state!;
     assert.deepEqual(
       examQuestions(s).map((q) => q.marks),
-      [1, 3, 3],
+      [1, 3, 3, 5],
     );
     s = afterExam(s, [], 1).state!;
     assert.equal(s.exam, 1);
     s = afterExam(s, ["y", "z"], 1).state!;
+    s = afterExam(s, [], 1).state!;
     const end = afterExam(s, [], 1);
     assert.equal(end.completed, true);
+    // 3 of 4 is under four in five: one idea to practise, named.
+    assert.match(end.say, /You answered 3 of 4 class questions well\. Practise this idea before class: /);
     assert.equal(end.state!.phase, "done");
     assert.match(end.say, /Here is the whole topic in short: S1\. S2\./);
     assert.match(end.say, /Say "next topic" when ready/);
   });
 
   it("revises weak parts in the final summary", () => {
-    const s: LessonState = { ...begin(), phase: "exam", exam: 2, weak: [1] };
+    const s: LessonState = { ...begin(), phase: "exam", exam: 3, weak: [1] };
     const end = afterExam(s, [], 1);
     assert.match(end.say, /what was tricky: Key point 2/);
   });
@@ -271,9 +276,9 @@ describe("written lesson (text chat)", () => {
     assert.match(out.say, /\*\*Your turn:\*\* Question 1\?$/);
   });
   it("lists missed exam points and ends with a summary", () => {
-    const s: LessonState = { ...text(), phase: "exam", exam: 2 };
+    const s: LessonState = { ...text(), phase: "exam", exam: 3 };
     const end = afterExam(s, ["x", "z"], 1);
-    assert.match(end.say, /also write: \n- x\n- z/);
+    assert.match(end.say, /complete, add: \n- x\n- z/);
     assert.match(end.say, /### Topic summary\n- S1\.\n- S2\./);
     assert.match(end.say, /Type \*\*next topic\*\*/);
   });
@@ -288,10 +293,10 @@ describe("test practice feedback", () => {
 
   it("says a wrong test answer is wrong and gives one more try", () => {
     const first = afterExam(atExam(), ["shift to cities"], 0);
-    assert.match(first.say, /^Not quite, that's not the answer\. .*Try once more: Define urbanisation\./);
+    assert.match(first.say, /^Not quite\. That's not the answer\. .*Try once more: Define urbanisation\./);
     assert.equal(first.state!.exam, 0);
     const second = afterExam(first.state!, ["shift to cities"], 0);
-    assert.match(second.say, /^That's still not it\. In the exam, write these points: shift to cities\. Question 2, for 3 marks:/);
+    assert.match(second.say, /^That's still not it\. A full answer says: shift to cities\. Question 2, for 3 marks:/);
     assert.equal(second.state!.exam, 1);
     assert.equal(second.state!.asked, 1);
     assert.equal(second.state!.correct, 0);
@@ -299,7 +304,7 @@ describe("test practice feedback", () => {
 
   it("gives the answer at once on a skip, and scores half marks or more as right", () => {
     const skipped = afterExam(atExam(), ["shift to cities"], 0, { reveal: true });
-    assert.match(skipped.say, /^Okay\. In the exam, write these points: shift to cities\./);
+    assert.match(skipped.say, /^Okay\. A full answer says: shift to cities\./);
     const s = afterExam(skipped.state!, ["z"], 2).state!;
     assert.equal(s.asked, 2);
     assert.equal(s.correct, 1);
@@ -307,7 +312,7 @@ describe("test practice feedback", () => {
 
   it("speaks each point as its own sentence", () => {
     const out = afterExam({ ...atExam(), exam: 1 }, ["x", "y."], 0, { reveal: true });
-    assert.match(out.say, /write these points: x\. y\. Question 3/);
+    assert.match(out.say, /A full answer says: x\. y\. Question 3/);
   });
 });
 
@@ -673,5 +678,85 @@ describe("one question per turn after a side question (Harvest Hymn, 2026-12-21)
     const out = askAgain(s);
     assert.equal(out.state, s);
     assert.match(out.say, /^Okay, here is the question: Question 1\?$/);
+  });
+});
+
+describe("clear steps and unchecked answers", () => {
+  const base = payload.plan.steps[0];
+  const step = { ...base, clear: true, move: "socratic" as const, explain: "Every locker starts closed.", example: "Follow locker 4. Person 2 closes it.",
+    key_terms: [{ term: "toggle", meaning: "change open to closed" }], check: { ...base.check, question: "Is locker 4 open, and why?", answer: "Closed, because Person 2 closed it." } };
+  const s = { ...startLesson({ ...payload, plan: { ...payload.plan, steps: [step] } })!, phase: "check" as const };
+
+  it("says the new word, the idea, one case, then the question", () => {
+    assert.match(
+      stepSpeech(s),
+      /a new word: toggle\. It means change open to closed\..*Every locker starts closed\..*Let's follow one example\. Follow locker 4\..*Now your turn\. Is locker 4 open, and why\?$/,
+    );
+  });
+
+  it("does not pass a sentence because it shares a number", () => {
+    const q = "What does Person 2 do to the lockers?";
+    assert.equal(gradeNumeric("Toggles every 2nd locker.", "Person 2 opens all lockers.", q), null);
+    assert.equal(gradeNumeric("The answer is 49.", "49", "What is 7 squared?"), "CORRECT");
+    assert.equal(gradeNumeric("49", "48", "What is 7 squared?"), "INCORRECT");
+  });
+
+  it("never praises an answer it could not check", async () => {
+    const out = afterCheck(s, "UNCERTAIN", "Person 2 opens all lockers");
+    assert.match(out.say, /^Let's check it together\. The answer is: Closed, because Person 2 closed it\./);
+    assert.equal(out.state!.correct, s.correct);
+    const down = new AnswerEvaluatorService({ complete: async () => { throw new Error("429"); } } as never);
+    assert.equal(await down.grade("Toggles every 2nd locker.", "toggles every 2nd person", "What does Person 2 do?", { spokenCheck: true }), "UNCERTAIN");
+    const clash = new AnswerEvaluatorService({ complete: async () => '{"says":"opens all","conflict":true,"grade":"CORRECT"}' } as never);
+    assert.equal(await clash.grade("Toggles every 2nd locker.", "Person 2 opens all lockers", "What does Person 2 do?", { spokenCheck: true }), "INCORRECT");
+  });
+});
+
+describe("understood, not only finished", () => {
+  const again = { explain: "Take a smaller town first.", question: "New question?", answer: "New answer" };
+
+  it("says what was wrong, then teaches another way and asks a new question", () => {
+    const s = afterHook(begin()).state!;
+    const one = afterCheck(s, "INCORRECT", "tall buildings", { why: "You named what a city looks like, not why it grows." });
+    assert.match(one.say, /^Not quite\. You named what a city looks like, not why it grows\. Let me explain it another way\./);
+    const two = afterCheck(one.state!, "INCORRECT", "buildings", { why: "", again });
+    assert.match(two.say, /Let's try a smaller example together\. Take a smaller town first\. Now this one: New question\?/);
+    assert.equal(two.state!.phase, "check");
+    assert.deepEqual(activeCheck(two.state!), again);
+    // Right on the third try: moves on, and the first question still comes back at the end.
+    const three = afterCheck(two.state!, "CORRECT", "New answer");
+    assert.equal(three.state!.phase, "ready");
+    assert.deepEqual(three.state!.weak, [0]);
+    // Wrong again: the answer to the question that was open, never a fourth try.
+    const stuck = afterCheck(two.state!, "INCORRECT", "no idea", { again });
+    assert.match(stuck.say, /The answer is: New answer\..*come back to this at the end/);
+    assert.equal(stuck.state!.phase, "ready");
+    // The next step starts with its own question.
+    assert.equal(activeCheck(advance(three.state!, "").state!).question, "Question 2?");
+  });
+
+  it("asks a weak step again in class practice; a right answer clears it", () => {
+    const s: LessonState = { ...begin(), phase: "explain_back", step: 1, weak: [0] };
+    const start = afterExplainBack(s, [], 2);
+    assert.match(start.say, /First, the ideas that were tricky.*Question 1, for 1 mark: Question 1\?/);
+    let now = afterExam(start.state!, [], 1).state!;
+    assert.deepEqual(now.weak, []);
+    // The list does not move when a weak step is cleared.
+    assert.equal(examQuestions(now)[1].question, "Define urbanisation.");
+    assert.equal(examQuestions(now).length, 5);
+    for (let i = 0; i < 3; i++) now = afterExam(now, [], 1).state!;
+    const end = afterExam(now, [], 1);
+    assert.match(end.say, /You answered 5 of 5 class questions well\. You are class-ready/);
+    assert.equal(classReady(end.state!)!.ready, true);
+  });
+
+  it("is never class-ready with a weak or skipped step left", () => {
+    let now = afterExplainBack({ ...markWeak(begin()), phase: "explain_back", step: 1 }, [], 2).state!;
+    now = afterExam(now, ["Answer 1"], 0, { reveal: true }).state!;
+    for (let i = 0; i < 4; i++) now = afterExam(now, [], 1).state!;
+    // An answer nobody could mark counts neither way.
+    assert.equal(afterExam({ ...now, exam: 0 }, ["x"], 0, { reveal: true, unchecked: true }).state!.practice!.asked, 5);
+    const r = classReady(now)!;
+    assert.deepEqual([r.ready, r.asked, r.right, r.practise], [false, 5, 4, ["Part title 1"]]);
   });
 });
