@@ -12,7 +12,8 @@ export const MSG = {
     "Sorry, I didn't catch that. Could you say it again?",
   sttFail: "Sorry, I didn't catch that. Could you say it again?",
   llmFail: "I had a little trouble thinking just now. Could you ask that again?",
-  ragFail: "I couldn't reach your textbook just now. Let's try that question once more.",
+  /** The AI is busy or did not answer. Never blame the textbook: the topic may well be in it. */
+  ragFail: "Sorry, I'm a little busy right now. Please ask me that again in a moment.",
   authExpired: "Your session expired. Please sign in again to continue voice tutoring.",
   ttsFail: "I have an answer, but I couldn't speak it. Check the transcript.",
   webrtcFail: "We couldn't start the voice connection. Tap Start Talking to try again.",

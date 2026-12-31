@@ -126,6 +126,18 @@ describe("voice panels", () => {
     const withBoard = { ...quad(""), workedSolution: { formula: "P = 4 × s" } };
     assert.equal(freshPanel(live, "math", withBoard), true);
   });
+  it("does not put the same lab under every answer", () => {
+    const live: { lastPanelKey?: string } = {};
+    const cube = (side: number, extra = {}) => ({
+      visualization: { visualizationType: "surface-area-volume", sliders: [{ id: "a", default: side }] }, ...extra,
+    });
+    const board = (given: string, step: string) => ({ workedSolution: { formula: "V = s³", given: [given], steps: [step] } });
+    assert.equal(freshPanel(live, "math", cube(3)), true);
+    assert.equal(freshPanel(live, "math", cube(5)), false);
+    assert.equal(freshPanel(live, "math", cube(3, board("s = 3", "Multiply"))), true);
+    assert.equal(freshPanel(live, "math", cube(3, board("s = 3", "Times it"))), false);
+    assert.equal(freshPanel(live, "math", cube(4, board("s = 4", "Multiply"))), true);
+  });
 });
 
 describe("bare numeric answers", () => {

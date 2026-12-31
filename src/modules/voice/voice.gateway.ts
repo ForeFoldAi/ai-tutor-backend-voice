@@ -16,16 +16,23 @@ import {
 } from "../conversation/conversation-memory.service";
 import type { ChatTurn } from "../tutor/interfaces";
 import { normalizeReplyMode } from "../tutor/reply-mode";
+import { Allowance } from "./allowance";
 import { VoiceService } from "./voice.service";
 import { WebrtcService } from "./webrtc.service";
 
-type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string; quiet?: boolean };
+type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string; quiet?: boolean; words?: Allowance; audio?: Allowance };
 
 const HEARTBEAT_MS = 30_000;
 /** A socket proves who it is in its first message; one that never does is closed. */
 const SIGN_IN_MS = 10_000;
 /** A mic frame is ~8 KB; the largest message is the chat history sent at the start. */
 const MAX_MESSAGE_BYTES = 1024 * 1024;
+/** Each typed question costs an AI call: 8 at once, then one every 3 seconds. */
+const TEXT_ALLOWANCE = [8, 1 / 3] as const;
+/** Live speech is 32 KB a second. Twice that, plus a minute saved up on a stalled network. */
+const AUDIO_ALLOWANCE = [2 * 1024 * 1024, 64 * 1024] as const;
+/** A student's open calls. More than one is normal for a moment, while a lost call reconnects. */
+const MAX_CALLS = 4;
 
 function normalizeAgentMode(raw: unknown): AssistantAgentMode | undefined {
   const m = String(raw || "")
@@ -53,6 +60,7 @@ function parseConversationHistory(raw: unknown): ChatTurn[] {
 @WebSocketGateway({ path: "/rtc/voice", maxPayload: MAX_MESSAGE_BYTES })
 export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
   private readonly log = new Logger(VoiceGateway.name);
+  private server?: Server;
 
   constructor(
     private readonly voice: VoiceService,
@@ -62,6 +70,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
   /** A phone that loses signal never closes its socket: end calls that miss a whole heartbeat. */
   afterInit(server: Server): void {
+    this.server = server;
     setInterval(() => {
       for (const c of server.clients as Set<Client>) {
         if (c.quiet) c.terminate();
@@ -91,7 +100,13 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
                   (raw as ArrayBufferView).byteLength,
                 )
               : null;
-        if (client.sessionId && buf && buf.length > 0) this.voice.onPcm(client.sessionId, buf);
+        if (!client.sessionId || !buf || buf.length === 0) return;
+        client.audio ??= new Allowance(...AUDIO_ALLOWANCE);
+        if (client.audio.take(buf.length)) this.voice.onPcm(client.sessionId, buf);
+        else {
+          this.log.warn(`audio flood student=${client.studentId}`);
+          client.close();
+        }
         return;
       }
       void this.onMessage(client, Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw));
@@ -119,6 +134,13 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     // is refused, and the student is signed out with the reason. No session is created here.
     if (!(await tokenAcceptedByApi(token))) {
       this.send(client, "token_expired", { message: MSG.authExpired });
+      return null;
+    }
+    let open = 0;
+    for (const c of (this.server?.clients ?? []) as Iterable<Client>) if (c !== client && c.studentId === user.studentId) open += 1;
+    if (open >= MAX_CALLS) {
+      this.send(client, "voice_error", { message: "You have too many voice calls open. Close the other tabs and try again." });
+      client.close();
       return null;
     }
     client.studentId = user.studentId;
@@ -193,6 +215,14 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
         return;
       }
       if (type === "text") {
+        client.words ??= new Allowance(...TEXT_ALLOWANCE);
+        if (!client.words.take(1)) {
+          this.send(client, "voice_error", {
+            message: "You're sending questions very quickly. Please wait a few seconds and try again.",
+            recoverable: true,
+          });
+          return;
+        }
         const rawIds = msg.image_ids ?? msg.imageIds;
         const imageIds = Array.isArray(rawIds)
           ? rawIds.map((x) => String(x || "").trim()).filter(Boolean)

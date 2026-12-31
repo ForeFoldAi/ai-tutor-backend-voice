@@ -314,6 +314,11 @@ export function heardText(parts: SpokenPart[], now: number): string {
     .join(" ");
 }
 
+/** When the student will have heard all of a reply (epoch ms); 0 when nothing was said. */
+export function playedUntil(speech?: { parts?: SpokenPart[] }): number {
+  return speech?.parts?.at(-1)?.to ?? 0;
+}
+
 const TTFA_SAMPLES = 8;
 const MAX_TTS_MISSES = 2;
 const PREROLL_SAMPLES = Math.floor(PCM_SAMPLE_RATE * 0.3);
@@ -1177,7 +1182,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         reply = rag.answer;
         if (rag.voiceMeta) this.applyVoiceMeta(session, rag.voiceMeta, live);
         checkExpected = rag.voiceMeta?.quiz_expected || "";
-        if (!reply) reply = MSG.notInTextbook;
+        if (!reply) reply = MSG.ragFail;
         // Only swap in the canned refusal while nothing has been spoken yet.
         // Once sentences are on the wire, rewriting `reply` would leave the
         // transcript and the stored history saying something the student
@@ -1794,7 +1799,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       !live.turnActive && !live.speaking && !this.fillerAudible(live) && !live.chunks.length &&
       // Words still being transcribed; noise that led to no reply is forgotten after a few seconds.
       !(live.pendingPcm && Date.now() - live.pendingAt < 5000) &&
-      Date.now() - live.lastSpokeAt > 1500
+      Date.now() - live.lastSpokeAt > 1500 &&
+      // Audio is sent faster than it plays: the student may still be listening to the last words.
+      Date.now() > playedUntil(live.lastSpeech) + 800
     );
   }
 
@@ -2795,14 +2802,15 @@ const MAX_SESSION_FIGURES = 10;
  */
 export function freshPanel(live: { lastPanelKey?: string }, kind: string, panel: Record<string, unknown>): boolean {
   const viz = ((panel.visualization as Record<string, unknown>) || panel) as Record<string, unknown>;
+  const board = panel.workedSolution as { formula?: unknown; given?: unknown } | undefined;
   const key = JSON.stringify([
     kind,
     viz.visualizationType ?? viz.experimentType ?? panel.experimentType ?? "",
     viz.initialShape ?? "",
     viz.showDiagonals ?? false,
-    (viz.sliders as Array<Record<string, unknown>> | undefined)?.map((s) => s.default) ?? [],
-    // A new worked board (formula + steps for this problem) is new content even on the same panel.
-    panel.workedSolution ?? null,
+    // Another formula or another problem's numbers is new content even on the same panel. The rest
+    // (step wording, slider positions) differs every time and put the same card under every answer.
+    board ? [board.formula ?? "", board.given ?? []] : null,
     // Step pictures all share one panel type: without their content, only a lesson's first one was sent.
     viz.lessonScene ?? null,
     viz.lessonScene ? (panel.conceptName ?? "") : "",
