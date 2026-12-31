@@ -12,7 +12,7 @@ import {
 } from "@nestjs/common";
 import { SkipThrottle } from "@nestjs/throttler";
 import { JwtAuthGuard } from "../../common/auth.guard";
-import { tokenAcceptedByApi } from "../../common/jwt";
+import { bearerToken, tokenAcceptedByApi, tutorHasStudent } from "../../common/jwt";
 import { MSG } from "../../common/messages";
 import { config, iceServers } from "../../config";
 import { ConversationService } from "../conversation/conversation.service";
@@ -109,7 +109,7 @@ export class VoiceController {
   async conversation(@Param("id") id: string, @Req() req: Authed) {
     const session = await this.conversations.get(id);
     if (session) {
-      if (!this.canRead(session.studentId, req)) throw new ForbiddenException();
+      if (!(await this.canRead(session.studentId, req))) throw new ForbiddenException();
       return {
         id: session.conversationId,
         sessionId: session.id,
@@ -118,13 +118,15 @@ export class VoiceController {
         tutor: session.tutor,
       };
     }
-    return { id, messages: await this.progress.conversationMessages(id, this.ownerFilter(req)) };
+    return { id, messages: await this.messages(id, req) };
   }
 
   @UseGuards(JwtAuthGuard)
   @Get("rtc/conversations/:id/messages")
-  messages(@Param("id") id: string, @Req() req: Authed) {
-    return this.progress.conversationMessages(id, this.ownerFilter(req));
+  async messages(@Param("id") id: string, @Req() req: Authed) {
+    const owner = await this.progress.conversationOwner(id);
+    if (!owner || !(await this.canRead(owner, req))) return [];
+    return this.progress.conversationMessages(id);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -143,20 +145,16 @@ export class VoiceController {
 
   @UseGuards(JwtAuthGuard)
   @Get("rtc/students/:id/progress")
-  studentProgress(@Param("id") id: string, @Req() req: Authed) {
-    if (id !== req.user.studentId && req.user.role !== "tutor") {
-      return [];
-    }
+  async studentProgress(@Param("id") id: string, @Req() req: Authed) {
+    if (!(await this.canRead(id, req))) return [];
     return this.progress.studentProgress(id);
   }
 
-  /** Tutors may review any transcript (unchanged); students only their own. */
-  private canRead(ownerId: string, req: Authed): boolean {
-    return ownerId === req.user.studentId || req.user.role === "tutor";
-  }
-
-  private ownerFilter(req: Authed): string | undefined {
-    return req.user.role === "tutor" ? undefined : req.user.studentId;
+  /** Students read their own records; tutors only those of students assigned to them. */
+  private async canRead(ownerId: string, req: Authed): Promise<boolean> {
+    if (ownerId === req.user.studentId) return true;
+    if (req.user.role.toLowerCase() !== "tutor") return false;
+    return tutorHasStudent(bearerToken(req.headers.authorization) || "", ownerId);
   }
 
   /** A session id alone must not let one student drive or end another student's call. */

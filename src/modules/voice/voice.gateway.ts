@@ -6,9 +6,8 @@ import {
   OnGatewayInit,
   WebSocketGateway,
 } from "@nestjs/websockets";
-import type { IncomingMessage } from "http";
 import type { Server, WebSocket } from "ws";
-import { tokenAcceptedByApi, verifyAccessToken } from "../../common/jwt";
+import { type AccessUser, tokenAcceptedByApi, verifyAccessToken } from "../../common/jwt";
 import { MSG } from "../../common/messages";
 import { iceServers } from "../../config";
 import {
@@ -23,6 +22,8 @@ import { WebrtcService } from "./webrtc.service";
 type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string; quiet?: boolean };
 
 const HEARTBEAT_MS = 30_000;
+/** A socket proves who it is in its first message; one that never does is closed. */
+const SIGN_IN_MS = 10_000;
 /** A mic frame is ~8 KB; the largest message is the chat history sent at the start. */
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 
@@ -72,7 +73,7 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     }, HEARTBEAT_MS).unref();
   }
 
-  handleConnection(client: Client, req: IncomingMessage): void {
+  handleConnection(client: Client): void {
     client.on("pong", () => {
       client.quiet = false;
     });
@@ -95,18 +96,33 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       }
       void this.onMessage(client, Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw));
     });
+    // The login token comes in session_start / session_resume, never in the address: addresses
+    // are written to proxy and server logs. Nothing else works until then (no client.sessionId).
+    const timer = setTimeout(() => {
+      if (!client.studentId) client.close();
+    }, SIGN_IN_MS);
+    client.on("close", () => clearTimeout(timer));
+    this.send(client, "session_started");
+  }
+
+  /** The signed-in student, or null after telling the client why not. */
+  private async signIn(client: Client, token: string): Promise<AccessUser | null> {
+    let user: AccessUser;
     try {
-      const host = req.headers.host || "localhost";
-      const url = new URL(req.url || "/", `http://${host}`);
-      const token = url.searchParams.get("token") || "";
-      const user = verifyAccessToken(token);
-      client.studentId = user.studentId;
-      this.log.log(`ws connected student=${user.studentId}`);
-      this.send(client, "session_started", { iceServers: iceServers() });
+      user = verifyAccessToken(token);
     } catch {
       this.send(client, "voice_error", { message: "Please sign in again." });
       client.close();
+      return null;
     }
+    // Signed in on another device since: the client's token_expired handler refreshes, the refresh
+    // is refused, and the student is signed out with the reason. No session is created here.
+    if (!(await tokenAcceptedByApi(token))) {
+      this.send(client, "token_expired", { message: MSG.authExpired });
+      return null;
+    }
+    client.studentId = user.studentId;
+    return user;
   }
 
   handleDisconnect(client: Client): void {
@@ -127,7 +143,6 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
           this.send(client, "voice_error", { message: "Voice server is restarting. Try again in a moment." });
           return;
         }
-        this.log.log(`session_start student=${client.studentId || "?"}`);
         await this.startCall(client, msg);
         return;
       }
@@ -219,13 +234,8 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
   private async startCall(client: Client, msg: Record<string, unknown>): Promise<void> {
     const token = String(msg.token || "");
-    const user = verifyAccessToken(token);
-    // Signed in on another device since: the client's token_expired handler refreshes, the refresh
-    // is refused, and the student is signed out with the reason. No session is created here.
-    if (!(await tokenAcceptedByApi(token))) {
-      this.send(client, "token_expired", { message: MSG.authExpired });
-      return;
-    }
+    const user = await this.signIn(client, token);
+    if (!user) return;
     const agentMode = normalizeAgentMode(msg.agentMode ?? msg.agent_mode);
     const history = parseConversationHistory(msg.conversationHistory ?? msg.conversation_history);
     const session = await this.voice.create({
@@ -283,11 +293,8 @@ export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
   private async resumeCall(client: Client, msg: Record<string, unknown>): Promise<void> {
     const token = String(msg.token || "");
-    const user = verifyAccessToken(token);
-    if (!(await tokenAcceptedByApi(token))) {
-      this.send(client, "token_expired", { message: MSG.authExpired });
-      return;
-    }
+    const user = await this.signIn(client, token);
+    if (!user) return;
     const sessionId = String(msg.sessionId || "");
     if (!sessionId) {
       this.send(client, "voice_error", { message: "Missing session id." });

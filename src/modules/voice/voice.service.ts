@@ -231,6 +231,12 @@ type Live = {
   unconfirmed: boolean;
   /** Lesson being built in the background; it starts by itself when ready. */
   lessonWait?: LessonWait;
+  /** The reply the student is hearing, or heard last. */
+  lastSpeech?: SpeechStream;
+  /** Database writes, in order, off the turn queue. */
+  saveQ?: Promise<unknown>;
+  /** Older turns are being folded into the summary. */
+  folding?: boolean;
 };
 
 type LessonWait = {
@@ -277,7 +283,36 @@ type SpeechStream = {
   holdPanel?: boolean;
   /** Laid-out transcript for a maths answer; replaces the spoken prose on screen. */
   displayText?: string;
+  /** Sentences sent, with when each one plays on the student's side. */
+  parts?: SpokenPart[];
+  /** Every sentence was sent (the student may still be listening to the last ones). */
+  sentAll?: boolean;
+  /** This reply in the conversation history, once it is there. */
+  turn?: ChatTurn;
+  /** Its database row. */
+  row?: Promise<string | null>;
+  /** What the student had heard when they cut it off. */
+  heard?: string;
 };
+
+type SpokenPart = { text: string; from: number; to: number };
+
+/**
+ * The words already played at `now`. Audio is sent much faster than it plays, so what was sent
+ * is not what was heard. ponytail: ignores network delay (~0.2 s, a word at most); have the
+ * client report its playback position if that ever matters.
+ */
+export function heardText(parts: SpokenPart[], now: number): string {
+  return parts
+    .filter((p) => p.from <= now)
+    .map((p) => {
+      if (p.to <= now) return p.text;
+      const words = p.text.split(/\s+/);
+      return words.slice(0, Math.max(1, Math.floor((words.length * (now - p.from)) / (p.to - p.from)))).join(" ");
+    })
+    .filter(Boolean)
+    .join(" ");
+}
 
 const TTFA_SAMPLES = 8;
 const MAX_TTS_MISSES = 2;
@@ -397,6 +432,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const prev = this.live.get(sessionId);
     if (prev) {
       prev.abort.abort();
+      this.cutSpeech(prev, Infinity);
       prev.lessonWait?.ctl.abort();
       this.clearFiller(prev);
     }
@@ -452,6 +488,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (owner !== undefined && live && live.owner !== owner) return;
     if (live) {
       live.abort.abort();
+      this.cutSpeech(live, Infinity); // the browser still plays what it already has
       live.lessonWait?.ctl.abort();
       this.clearFiller(live);
       this.filler.release(sessionId);
@@ -676,6 +713,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     const live = this.live.get(sessionId);
     live?.abort.abort();
     if (live) {
+      this.cutSpeech(live);
       live.bargedAt = Date.now();
       const wasAudible = live.speaking || this.fillerAudible(live);
       if (this.fillerAudible(live)) {
@@ -721,6 +759,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
     const live = this.live.get(sessionId);
     live?.abort.abort();
+    if (live) this.cutSpeech(live);
     live?.lessonWait?.ctl.abort();
     if (live) this.clearFiller(live);
     this.filler.release(sessionId);
@@ -1224,7 +1263,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           tutorAction: action,
           isRecall: recall,
         });
-        await this.discardTurn(live, session, speech, turnId, opts);
+        await this.discardTurn(live, session, speech, turnId, opts, utterance);
         return;
       }
 
@@ -1232,10 +1271,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         live.emit("transcript", userTranscriptCommitted(turnId, utterance));
       }
 
+      const turn: ChatTurn = { role: "assistant", content: reply };
+      speech.turn = turn;
       const turns: ChatTurn[] = opts.synthetic
         ? // Internal greet prompt is not a student utterance.
-          [...history, { role: "assistant", content: reply }]
-        : [...history, { role: "user", content: utterance }, { role: "assistant", content: reply }];
+          [...history, turn]
+        : [...history, { role: "user", content: utterance }, turn];
       session.recentMessages = turns;
       if (!opts.synthetic) session.studentLog = appendStudentLog(session.studentLog, utterance);
       await this.memory.save(session);
@@ -1273,21 +1314,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         if (tail) this.streamSay(live, session, speech, tail);
         await this.finishSpeech(live, session, speech);
       } else {
-        await this.speak(sessionId, reply, { turnId, signal, action });
+        await this.speak(sessionId, reply, { turnId, signal, action, turn });
       }
-      // Fold + DB writes after the reply is out; the turn queue still finishes them before the next turn.
-      const folded = await this.summary.fold(session.recentMessages, session.summary);
-      session.summary = folded.summary;
-      session.recentMessages = folded.recent;
-      if (!opts.synthetic) {
-        await this.progress.recordMessage(session.conversationId, "user", utterance);
-      }
-      await this.progress.recordMessage(session.conversationId, "assistant", reply);
-      await this.memory.save(session);
+      this.saveTurn(live, session, opts.synthetic ? "" : utterance, turn, turnStillActive(signal, turnId, live?.turnId));
+      void this.foldLater(live, session);
     } catch (err) {
       this.log.warn(`turn ${err}`);
       if (signal?.aborted) {
-        await this.discardTurn(live, session, speech, turnId, opts);
+        await this.discardTurn(live, session, speech, turnId, opts, utterance);
         return;
       }
       session.state = "ERROR";
@@ -1896,7 +1930,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (!reply) reply = MSG.didntCatch;
 
       if (!turnStillActive(signal, turnId, live?.turnId)) {
-        await this.discardTurn(live, session, speech, turnId, opts);
+        await this.discardTurn(live, session, speech, turnId, opts, utterance);
         return;
       }
 
@@ -1904,9 +1938,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         live.emit("transcript", userTranscriptCommitted(turnId, utterance));
       }
 
-      const turns: ChatTurn[] = opts.synthetic
-        ? [...history, { role: "assistant", content: reply }]
-        : [...history, { role: "user", content: utterance }, { role: "assistant", content: reply }];
+      const turn: ChatTurn = { role: "assistant", content: reply };
+      speech.turn = turn;
+      const turns: ChatTurn[] = opts.synthetic ? [...history, turn] : [...history, { role: "user", content: utterance }, turn];
       session.recentMessages = turns;
       if (!opts.synthetic) session.studentLog = appendStudentLog(session.studentLog, utterance);
       await this.memory.save(session);
@@ -1928,16 +1962,13 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         live?.emit("transcript", assistantTranscript(turnId, reply, "ANSWER"));
         await this.finishSpeech(live, session, speech);
       } else {
-        await this.speak(sessionId, reply, { turnId, signal, action: "ANSWER" });
+        await this.speak(sessionId, reply, { turnId, signal, action: "ANSWER", turn });
       }
-      if (!opts.synthetic) {
-        await this.progress.recordMessage(session.conversationId, "user", utterance);
-      }
-      await this.progress.recordMessage(session.conversationId, "assistant", reply);
+      this.saveTurn(live, session, opts.synthetic ? "" : utterance, turn, turnStillActive(signal, turnId, live?.turnId));
     } catch (err) {
       this.log.warn(`assistant turn ${err}`);
       if (signal?.aborted) {
-        await this.discardTurn(live, session, speech, turnId, opts);
+        await this.discardTurn(live, session, speech, turnId, opts, utterance);
         return;
       }
       session.state = "ERROR";
@@ -1958,11 +1989,74 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     speech: SpeechStream,
     turnId: number,
     opts: { synthetic?: boolean } = {},
+    utterance = "",
   ): Promise<void> {
     if (live && turnId > 0 && !opts.synthetic) {
       live.emit("turn_cancelled", turnCancelledPayload(turnId));
     }
     await this.releaseTurnAudio(live, session, speech);
+    // Cut off before the answer was finished, but part of it was heard: "what do you mean by
+    // that?" is about those words, so the next turn has to know them.
+    if (!live || !speech.heard || speech.turn) return;
+    const turn: ChatTurn = { role: "assistant", content: speech.heard };
+    const asked = opts.synthetic ? "" : utterance;
+    session.recentMessages = [...session.recentMessages, ...(asked ? [{ role: "user" as const, content: asked }] : []), turn];
+    if (asked) session.studentLog = appendStudentLog(session.studentLog, asked);
+    if (this.live.get(live.sessionId) === live) await this.memory.save(session);
+    this.saveTurn(live, session, asked, turn);
+  }
+
+  /** The student stopped listening at `now`: history keeps only what they had heard by then. */
+  private cutSpeech(live: Live, now = Date.now()): void {
+    const speech = live.lastSpeech;
+    live.lastSpeech = undefined;
+    if (!speech?.parts?.length) return;
+    if (speech.sentAll && speech.parts[speech.parts.length - 1].to <= now) return; // heard it all
+    speech.heard = heardText(speech.parts, now);
+    if (!speech.turn) return; // still being written: discardTurn keeps the heard part
+    speech.turn.content = speech.heard;
+    const heard = speech.heard;
+    void speech.row?.then((id) => (id ? this.progress.updateMessage(id, heard) : undefined));
+  }
+
+  /** Write a finished turn to the database without keeping the student's next question waiting. */
+  private saveTurn(live: Live | undefined, session: VoiceSession, utterance: string, turn: ChatTurn, finished = true): void {
+    // Cut off before its first word: the question stands, the answer was never given.
+    if (!finished && live && !live.answerAudioStarted) turn.content = "";
+    if (!turn.content) {
+      session.recentMessages = session.recentMessages.filter((t) => t !== turn);
+      if (live && this.live.get(live.sessionId) === live) void this.memory.save(session);
+    }
+    const row = (live?.saveQ ?? Promise.resolve()).then(async () => {
+      if (utterance) await this.progress.recordMessage(session.conversationId, "user", utterance);
+      return turn.content ? this.progress.recordMessage(session.conversationId, "assistant", turn.content) : null;
+    });
+    if (!live) return;
+    live.saveQ = row;
+    if (live.lastSpeech?.turn === turn) live.lastSpeech.row = row;
+  }
+
+  /** Summarise old turns (an AI call) in the background; only the swap itself takes a place in the queue. */
+  private async foldLater(live: Live | undefined, session: VoiceSession): Promise<void> {
+    if (!live || live.folding) return;
+    live.folding = true;
+    try {
+      const before = session.recentMessages;
+      const folded = await this.summary.fold(before, session.summary);
+      if (folded.recent === before) return;
+      const gone = new Set(before.filter((t) => !folded.recent.includes(t)));
+      await this.enqueueTurn(live.sessionId, async () => {
+        // Ended, or continued on another connection: that one folds for itself.
+        if (this.live.get(live.sessionId) !== live) return;
+        session.summary = folded.summary;
+        session.recentMessages = session.recentMessages.filter((t) => !gone.has(t));
+        await this.memory.save(session);
+      });
+    } catch (err) {
+      this.log.warn(`fold ${err}`);
+    } finally {
+      live.folding = false;
+    }
   }
 
   /** Drop partial TTS and put the client back in listen mode after a cancelled turn. */
@@ -2467,6 +2561,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       await this.releaseTurnAudio(live, session);
       return;
     }
+    speech.sentAll = true;
     voiceLog("tts", { sessionId: live.sessionId, ttsMs: Date.now() - live.turnStartedAt });
     await this.endSpeech(live, session);
   }
@@ -2561,6 +2656,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     // TURN server is configured, so WS is the one that works behind NAT.
     // Move to the datachannel only if you also drop the WS binary path.
     live.emitPcm?.(packed);
+    if (speech) {
+      live.lastSpeech = speech;
+      const parts = (speech.parts ??= []);
+      const from = Math.max(Date.now(), parts.at(-1)?.to ?? 0);
+      parts.push({ text: prepared.say, from, to: from + (at16.length * 1000) / PCM_SAMPLE_RATE });
+    }
     // Mirror spoken text with the audio so the transcript keeps pace.
     if (turnId > 0 && speech && !speech.transcriptFinal) {
       speech.spokenText = speech.spokenText
@@ -2593,7 +2694,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   private async speak(
     sessionId: string,
     text: string,
-    opts: { turnId?: number; signal?: AbortSignal; action?: string } = {},
+    opts: { turnId?: number; signal?: AbortSignal; action?: string; turn?: ChatTurn } = {},
   ): Promise<void> {
     const live = this.live.get(sessionId);
     const session = await this.memory.get(sessionId);
@@ -2611,6 +2712,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       turnId,
       spokenText: "",
       transcriptAction: opts.action,
+      turn: opts.turn,
     };
     // Full reply is already known on the buffered path — show it with first audio.
     if (turnId > 0 && text.trim()) {
@@ -2637,6 +2739,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       speech.failed = true;
     }
     if (!turnStillActive(opts.signal, turnId, live.turnId) || live.turnId !== startedIn) return;
+    speech.sentAll = true;
     if (speech.failed || speech.misses >= MAX_TTS_MISSES || (!speech.begun && speech.misses > 0)) {
       live.emit("voice_error", { message: MSG.ttsFail, recoverable: true });
     }
