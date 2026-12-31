@@ -48,6 +48,8 @@ export class SileroVad {
   private leftover = new Float32Array(0);
   private state = new Float32Array(STATE_LEN);
   private speaking = false;
+  /** Audio heard so far, in ms. Silence is timed by the audio itself: arrival time ends turns early on a network stall. */
+  private clockMs = 0;
   private lastVoiceAt = 0;
   private voicedFrames = 0;
   private endedVoicedFrames = 0;
@@ -71,11 +73,16 @@ export class SileroVad {
     return (this.endedVoicedFrames * SILERO_WINDOW * 1000) / PCM_SAMPLE_RATE;
   }
 
+  /** Voiced audio so far in the segment being captured. */
+  get voicedMs(): number {
+    return (this.voicedFrames * SILERO_WINDOW * 1000) / PCM_SAMPLE_RATE;
+  }
+
   async ready(): Promise<void> {
     if (!this.infer) this.infer = await loadSilero();
   }
 
-  async push(samples: Int16Array, now = Date.now()): Promise<VadEvent[]> {
+  async push(samples: Int16Array): Promise<VadEvent[]> {
     if (!this.infer) this.infer = await loadSilero();
     const f32 = new Float32Array(samples.length);
     for (let i = 0; i < samples.length; i++) f32[i] = samples[i] / 32768;
@@ -88,7 +95,8 @@ export class SileroVad {
       const frame = merged.subarray(o, o + SILERO_WINDOW);
       const { p, state } = await this.infer(frame, this.state);
       this.state = new Float32Array(state);
-      events.push(this.step(p, now));
+      this.clockMs += (SILERO_WINDOW * 1000) / PCM_SAMPLE_RATE;
+      events.push(this.step(p, this.clockMs));
       o += SILERO_WINDOW;
     }
     this.leftover = new Float32Array(merged.length - o);

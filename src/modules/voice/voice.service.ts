@@ -227,6 +227,8 @@ type Live = {
   utterGen: number;
   /** Current capture continues an already-accepted utterance, so its own voiced length doesn't gate it. */
   merged: boolean;
+  /** Sound heard while the answer is being prepared, not yet long enough to be the student speaking. */
+  unconfirmed: boolean;
   /** Lesson being built in the background; it starts by itself when ready. */
   lessonWait?: LessonWait;
 };
@@ -249,6 +251,8 @@ type SpeechStream = {
   dispatched: number;
   begun: boolean;
   failed: boolean;
+  /** Sentences in a row that could not be turned into audio. One is skipped; two end the audio. */
+  misses: number;
   /** Ordered emit chain — never parallelize PCM / transcript. */
   queue: Promise<void>;
   /**
@@ -276,6 +280,7 @@ type SpeechStream = {
 };
 
 const TTFA_SAMPLES = 8;
+const MAX_TTS_MISSES = 2;
 const PREROLL_SAMPLES = Math.floor(PCM_SAMPLE_RATE * 0.3);
 /**
  * A refusal the student should hear as MSG.notInTextbook instead.
@@ -427,6 +432,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       pendingAt: 0,
       utterGen: 0,
       merged: false,
+      unconfirmed: false,
     };
     this.live.set(sessionId, live);
     void this.memory.get(sessionId).then((s) => {
@@ -451,7 +457,13 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       this.filler.release(sessionId);
       this.live.delete(sessionId);
     }
-    await this.ownership.release(sessionId);
+    const owned = await this.ownership.release(sessionId);
+    // Leave a minute for a quick reconnect, then drop our copy; Redis keeps the session for a later resume.
+    setTimeout(() => {
+      if (!this.live.has(sessionId)) this.memory.evict(sessionId);
+    }, 60_000).unref();
+    // Another server resumed this call: our copy is older than its own.
+    if (owned === false) return;
     const session = await this.memory.get(sessionId);
     if (session && session.state !== "ENDED") {
       session.state = "IDLE";
@@ -546,6 +558,16 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         this.clearFiller(live);
         voiceLog("utterance_merged", { sessionId: live.sessionId });
       }
+      // A cough or a door must not cancel the answer being prepared: wait until enough voice is heard.
+      if (
+        live.turnActive &&
+        !live.speaking &&
+        !this.fillerAudible(live) &&
+        live.vad.voicedMs < config.sttMinVoicedMs
+      ) {
+        live.unconfirmed = true;
+        return;
+      }
       live.emit("student_started_speaking");
       // Filler audio is interruptible AI audio like any other — it does not set
       // `speaking`, so barge-in has to check it explicitly. A turn that is still
@@ -557,6 +579,13 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       }
     } else if (live.chunks.length > 0 || events.includes("speech")) {
       live.chunks.push(samples);
+      if (live.unconfirmed && live.vad.voicedMs >= config.sttMinVoicedMs) {
+        live.unconfirmed = false;
+        live.emit("student_started_speaking");
+        if ((live.speaking || live.turnActive) && loudestRms(concat(live.chunks)) >= config.sttMinSpeechRms) {
+          void this.interruptSession(live.sessionId);
+        }
+      }
     } else {
       live.preroll.push(samples);
       let n = live.preroll.reduce((a, b) => a + b.length, 0);
@@ -568,6 +597,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   }
 
   private endUtterance(live: Live): void {
+    if (live.unconfirmed) {
+      // Only noise: the client was never told, and the answer being prepared carries on.
+      voiceLog("utterance_dropped", { sessionId: live.sessionId, voicedMs: live.vad.lastVoicedMs });
+      live.unconfirmed = false;
+      live.chunks = [];
+      live.vad.reset();
+      return;
+    }
     live.emit("student_stopped_speaking");
     const merged = trimTrailingHang(concat(live.chunks), config.vadHangMs, 300, PCM_SAMPLE_RATE);
     live.chunks = [];
@@ -658,6 +695,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         live.preroll = [];
         live.pendingPcm = null;
         live.merged = false;
+        live.unconfirmed = false;
         live.vad.reset();
         live.lastSpokeAt = Date.now();
       }
@@ -670,7 +708,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       await this.memory.save(session);
     }
     live?.emit("ai_interrupted");
-    live?.emit("student_started_speaking");
+    // Only while the student really is speaking: after a tap on Interrupt and silence, this left
+    // the screen on "Hearing you…" until the 45 s watchdog.
+    if (live?.vad.active) live.emit("student_started_speaking");
   }
 
   async end(sessionId: string): Promise<void> {
@@ -912,6 +952,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       dispatched: 0,
       begun: false,
       failed: false,
+      misses: 0,
       queue: Promise.resolve(),
       signal,
       turnId,
@@ -1835,6 +1876,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       dispatched: 0,
       begun: false,
       failed: false,
+      misses: 0,
       queue: Promise.resolve(),
       signal,
       turnId,
@@ -1932,6 +1974,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (!live) return;
     if (speech) {
       await speech.queue.catch(() => undefined);
+      // Cut by the student: what is being recorded now belongs to their new words.
+      if (!turnStillActive(speech.signal, speech.turnId, live.turnId)) return;
       if (speech.begun || live.speaking) {
         live.speaking = false;
         await this.endSpeech(live, session);
@@ -2387,10 +2431,16 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     // Start Edge TTS immediately so N+1 overlaps emit of N — but join the
     // queue with Promise.all so a TimeoutError cannot become an unhandled
     // rejection while still waiting on the previous chunk (Node 20+ aborts).
-    const synthP = this.prepareSpeech(chunk, session, live);
+    const synthP = this.prepareOrSkip(chunk, session, live);
     speech.queue = Promise.all([speech.queue, synthP])
       .then(async ([, prepared]) => {
         if (speech.failed || !turnStillActive(speech.signal, speech.turnId, live?.turnId)) return;
+        if (prepared === "failed") {
+          speech.misses += 1;
+          speech.failed = speech.misses >= MAX_TTS_MISSES;
+          return;
+        }
+        speech.misses = 0;
         if (!prepared || !live) return;
         if (!turnStillActive(speech.signal, speech.turnId, live.turnId)) return;
         await this.emitPreparedChunk(live, session, prepared, speech.signal, speech.turnId, speech);
@@ -2398,7 +2448,6 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       .catch((err) => {
         speech.failed = true;
         this.log.warn(`tts stream ${err}`);
-        live?.emit("voice_error", { message: MSG.ttsFail, recoverable: true });
       });
   }
 
@@ -2409,6 +2458,10 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   ): Promise<void> {
     await speech.queue;
     if (!live) return;
+    if (!turnStillActive(speech.signal, speech.turnId, live.turnId)) return;
+    if (speech.failed || (!speech.begun && speech.misses > 0)) {
+      live.emit("voice_error", { message: MSG.ttsFail, recoverable: true });
+    }
     if (!speech.begun) {
       // No audio ever went out (TTS failed / nothing speakable): still hand the mic back.
       await this.releaseTurnAudio(live, session);
@@ -2458,6 +2511,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         throw err;
       },
     );
+  }
+
+  /** One sentence the voice service refuses is skipped, not the end of the answer. */
+  private prepareOrSkip(chunk: string, session: VoiceSession, live?: Live): Promise<PreparedSpeech | null | "failed"> {
+    return this.prepareSpeech(chunk, session, live).catch((err) => {
+      this.log.warn(`tts chunk skipped: ${err}`);
+      return "failed" as const;
+    });
   }
 
   /**
@@ -2519,6 +2580,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     live.lastSpokeAt = Date.now();
     live.chunks = [];
     live.preroll = [];
+    live.unconfirmed = false;
     live.vad.reset();
     if (!live.abort.signal.aborted) {
       session.state = "LISTENING";
@@ -2538,10 +2600,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (!live || !session) return;
     const turnId = opts.turnId ?? 0;
     if (!turnStillActive(opts.signal, turnId, live.turnId)) return;
+    const startedIn = live.turnId; // an interrupt bumps it
     const speech: SpeechStream = {
       dispatched: 0,
       begun: false,
       failed: false,
+      misses: 0,
       queue: Promise.resolve(),
       signal: opts.signal,
       turnId,
@@ -2558,16 +2622,22 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     try {
       await forEachWithPrefetch(
         chunks,
-        (chunk) => this.prepareSpeech(chunk, session, live),
+        (chunk) => this.prepareOrSkip(chunk, session, live),
         async (prepared) => {
           if (!prepared) return true;
-          if (!turnStillActive(opts.signal, turnId, live.turnId)) return false;
+          if (!turnStillActive(opts.signal, turnId, live.turnId) || live.turnId !== startedIn) return false;
+          if (prepared === "failed") return ++speech.misses < MAX_TTS_MISSES;
+          speech.misses = 0;
           return this.emitPreparedChunk(live, session, prepared, opts.signal, turnId, speech);
         },
       );
       voiceLog("tts", { sessionId, ttsMs: Date.now() - t0 });
     } catch (err) {
       this.log.warn(`tts ${err}`);
+      speech.failed = true;
+    }
+    if (!turnStillActive(opts.signal, turnId, live.turnId) || live.turnId !== startedIn) return;
+    if (speech.failed || speech.misses >= MAX_TTS_MISSES || (!speech.begun && speech.misses > 0)) {
       live.emit("voice_error", { message: MSG.ttsFail, recoverable: true });
     }
     await this.endSpeech(live, session);

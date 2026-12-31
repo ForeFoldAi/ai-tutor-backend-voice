@@ -138,6 +138,11 @@ export class ConversationMemoryService implements OnModuleDestroy {
     }
   }
 
+  /** Forget the in-process copy; Redis still has it. Without Redis this is the only copy, so keep it. */
+  evict(id: string): void {
+    if (this.redis) this.mem.delete(id);
+  }
+
   async drop(id: string): Promise<void> {
     this.mem.delete(id);
     try {

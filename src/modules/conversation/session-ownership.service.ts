@@ -35,39 +35,40 @@ export class SessionOwnershipService implements OnModuleDestroy {
     }
   }
 
-  /** Claim live WS ownership for this instance. */
+  /**
+   * Take live WS ownership for this instance. The newest connection wins: the gateway has already
+   * checked the call belongs to this student, and a client only reconnects when its old socket is
+   * gone. Refusing locked students out for up to 30 minutes after a server restart.
+   */
   async claim(sessionId: string): Promise<ClaimResult> {
     const r = this.redis;
     if (!r) return "no_redis";
     const k = ownerKey(sessionId);
     try {
-      const current = await r.client.get(k);
-      if (current === this.owner) {
-        await r.client.expire(k, config.sessionTtlSec);
-        return "ok";
-      }
-      if (current) return "owned_elsewhere";
-      const ok = await r.client.set(k, this.owner, "EX", config.sessionTtlSec, "NX");
-      return ok === "OK" ? "ok" : "owned_elsewhere";
+      await r.client.set(k, this.owner, "EX", config.sessionTtlSec);
+      return "ok";
     } catch (err) {
       this.log.warn(`claim ${sessionId}: ${err}`);
       return "no_redis";
     }
   }
 
-  async release(sessionId: string): Promise<void> {
+  /** @returns false when another server has taken this call over. */
+  async release(sessionId: string): Promise<boolean> {
     const r = this.redis;
-    if (!r) return;
+    if (!r) return true;
     const k = ownerKey(sessionId);
     try {
-      await r.client.eval(
-        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+      const res = await r.client.eval(
+        "local o = redis.call('get', KEYS[1]) if o == ARGV[1] then redis.call('del', KEYS[1]) return 1 elseif o then return 0 else return 1 end",
         1,
         k,
         this.owner,
       );
+      return res !== 0;
     } catch (err) {
       this.log.debug(`release ${sessionId}: ${err}`);
+      return true;
     }
   }
 

@@ -3,10 +3,11 @@ import { Logger } from "@nestjs/common";
 import {
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   WebSocketGateway,
 } from "@nestjs/websockets";
 import type { IncomingMessage } from "http";
-import type { WebSocket } from "ws";
+import type { Server, WebSocket } from "ws";
 import { tokenAcceptedByApi, verifyAccessToken } from "../../common/jwt";
 import { MSG } from "../../common/messages";
 import { iceServers } from "../../config";
@@ -19,7 +20,11 @@ import { normalizeReplyMode } from "../tutor/reply-mode";
 import { VoiceService } from "./voice.service";
 import { WebrtcService } from "./webrtc.service";
 
-type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string };
+type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string; quiet?: boolean };
+
+const HEARTBEAT_MS = 30_000;
+/** A mic frame is ~8 KB; the largest message is the chat history sent at the start. */
+const MAX_MESSAGE_BYTES = 1024 * 1024;
 
 function normalizeAgentMode(raw: unknown): AssistantAgentMode | undefined {
   const m = String(raw || "")
@@ -44,8 +49,8 @@ function parseConversationHistory(raw: unknown): ChatTurn[] {
   return out.slice(-14);
 }
 
-@WebSocketGateway({ path: "/rtc/voice" })
-export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
+@WebSocketGateway({ path: "/rtc/voice", maxPayload: MAX_MESSAGE_BYTES })
+export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
   private readonly log = new Logger(VoiceGateway.name);
 
   constructor(
@@ -54,7 +59,23 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly memory: ConversationMemoryService,
   ) {}
 
+  /** A phone that loses signal never closes its socket: end calls that miss a whole heartbeat. */
+  afterInit(server: Server): void {
+    setInterval(() => {
+      for (const c of server.clients as Set<Client>) {
+        if (c.quiet) c.terminate();
+        else {
+          c.quiet = true;
+          c.ping();
+        }
+      }
+    }, HEARTBEAT_MS).unref();
+  }
+
   handleConnection(client: Client, req: IncomingMessage): void {
+    client.on("pong", () => {
+      client.quiet = false;
+    });
     client.on("message", (raw, isBinary) => {
       if (isBinary) {
         // Trust the ws isBinary flag — text JSON also arrives as Buffer.
@@ -274,12 +295,12 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
     const session = await this.memory.get(sessionId);
     if (!session || session.studentId !== user.studentId) {
-      this.send(client, "voice_error", { message: "Session expired. Start a new voice session." });
+      this.send(client, "voice_error", { message: "Session expired. Start a new voice session.", code: "session_gone" });
       return;
     }
     const updated = await this.voice.updateAccessToken(sessionId, token, user.studentId);
     if (!updated) {
-      this.send(client, "voice_error", { message: "Session expired. Start a new voice session." });
+      this.send(client, "voice_error", { message: "Session expired. Start a new voice session.", code: "session_gone" });
       return;
     }
     client.sessionId = sessionId;
