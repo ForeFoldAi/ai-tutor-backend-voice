@@ -164,6 +164,8 @@ const WORDING_ASK = /\b(?:can|could|should|may|shall|must)\s+(?:i|we)\s+(?:also\
 export function isRecallQuestion(q: string): boolean {
   const s = q.trim();
   if (!s) return false;
+  // "Repeat the chapter concept" wants it taught again, not a report on what was said.
+  if (/^repeat\b.*\b(?:concepts?|chapters?|topics?|lessons?)\b/i.test(s)) return false;
   if (/^(repeat|say that again)\b/i.test(s)) return true;
   if (RECALL_META.test(s)) return true;
   if (RECALL_MEMORY.test(s)) return true;

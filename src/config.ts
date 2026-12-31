@@ -4,7 +4,7 @@ import { resolve } from "path";
 function loadDotEnv(): void {
   for (const p of [resolve(process.cwd(), ".env"), resolve(__dirname, "../.env")]) {
     if (!existsSync(p)) continue;
-    for (const line of readFileSync(p, "utf8").split("\n")) {
+    for (const line of readFileSync(p, "utf8").split(/\r?\n/)) {
       const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
       if (!m || process.env[m[1]]) continue;
       process.env[m[1]] = m[2].replace(/^["']|["']$/g, "").trim();

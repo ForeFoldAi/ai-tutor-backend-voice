@@ -11,6 +11,7 @@ describe("recall detection", () => {
       "What was the last thing you said?",
       "What did you tell me just now?",
       "Repeat that.",
+      "Repeat step 2",
       "Say that again",
       "What have we covered so far?",
       // Meta forms that omit ask/say/tell — previously missed.
@@ -50,6 +51,8 @@ describe("recall detection", () => {
       "Who was Akbar?",
       "Explain the Battle of Talikota.",
       "What is a chapter name?",
+      "Repeat the chapter concept.",
+      "Repeat the Cha concept. What is the Cha Kheri God?",
       "Do you remember the formula for area?",
       "What is the first law of motion?",
       "Who was the first king of Vijayanagara?",

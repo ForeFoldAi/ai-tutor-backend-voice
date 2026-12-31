@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import jwt from "jsonwebtoken";
 import { config } from "../../config";
 import { VoiceController } from "./voice.controller";
@@ -192,5 +197,24 @@ describe("who may connect and read", () => {
     assert.deepEqual(await ctl.messages("c2", tutor), []);
     assert.deepEqual(await ctl.messages("c1", as("1", "student")), ["msg"]);
     assert.deepEqual(await ctl.messages("c1", as("2", "student")), []);
+  });
+});
+
+describe("settings file", () => {
+  it("is read when saved with Windows line endings", () => {
+    // Every line was skipped, so the default login key refused every student.
+    const dir = mkdtempSync(join(tmpdir(), "voice-env-"));
+    try {
+      writeFileSync(join(dir, ".env"), "PORT=8123\r\nEDGE_TTS_VOICE=test-voice\r\n");
+      const file = pathToFileURL(resolve("src/config.ts")).href;
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.PORT;
+      delete env.EDGE_TTS_VOICE;
+      const code = `import(${JSON.stringify(file)}).then((m) => { const c = (m.config ? m : m.default).config; console.log(c.port, c.edgeTtsVoice); })`;
+      const out = execFileSync(process.execPath, ["--import", pathToFileURL(require.resolve("tsx")).href, "-e", code], { cwd: dir, env });
+      assert.equal(String(out).trim(), "8123 test-voice");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
