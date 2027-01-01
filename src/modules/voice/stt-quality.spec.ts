@@ -105,6 +105,8 @@ describe("meaningful transcript", () => {
     assert.equal(isLowConfidenceShort("Thank you.", -0.2, -0.75), false);
     assert.equal(isLowConfidenceShort("What is the political map of India?", -0.9, -0.75), false);
     assert.equal(isLowConfidenceShort("Six", undefined, -0.75), false);
+    for (const said of ["Hey, tutor!", "Okay, start.", "Go on please"]) assert.equal(isLowConfidenceShort(said, -0.79, -0.75), false, said);
+    for (const noise of ["Thank you.", "I'm not sure.", "Bye bye.", "See you later"]) assert.equal(isLowConfidenceShort(noise, -0.79, -0.75), true, noise);
   });
   it("strips spoken hesitation before a question", () => {
     assert.equal(stripLeadIn("So what is political map?"), "What is political map?");
@@ -191,6 +193,8 @@ describe("number sound-alikes while a numeric answer is expected", () => {
     assert.equal(fixNumberHomophones("Do do do do do do do do do.", true), "2");
     assert.equal(fixNumberHomophones("Ten to the power do", true), "10 to the power 2");
     assert.equal(fixNumberHomophones("The answer is for", true), "The answer is 4");
+    assert.equal(fixNumberHomophones("WANNU.", true), "1.");
+    assert.equal(fixNumberHomophones("WANNU.", false), "WANNU.");
   });
   it("never touches real sentences or non-numeric turns", () => {
     assert.equal(fixNumberHomophones("Do you mean 10 to the power 2?", true), "Do you mean 10 to the power 2?");

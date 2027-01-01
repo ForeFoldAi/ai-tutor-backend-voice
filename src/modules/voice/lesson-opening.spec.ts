@@ -228,6 +228,8 @@ describe("waiting words", () => {
     for (const t of ["okay", "What going on?", "Why what is the reason?", "how long?", "Is it ready?", "hello"]) assert.equal(isWaitingRemark(t), true, t);
     for (const t of ["What is divisibility?", "Why is 12 divisible by 3?", "What is a multiple?", "start topic 3", ""]) assert.equal(isWaitingRemark(t), false, t);
     assert.equal(isTopicsListRequest("Can you list all the topics of this chapter?"), true);
+    assert.equal(isTopicsListRequest("What all topics are there?"), true);
+    assert.equal(isTopicsListRequest("What topics do we have?"), true);
     assert.equal(isTopicsListRequest("start topic 2"), false);
     assert.equal(isTopicsListRequest("show me topic 2"), false);
     assert.equal(aboutTime(610), "in about 10 minutes");

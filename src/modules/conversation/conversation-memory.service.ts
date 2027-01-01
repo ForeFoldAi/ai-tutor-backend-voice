@@ -55,6 +55,8 @@ export type VoiceSession = {
    * "lesson" teaches the topic any question is about. Unset = guess from the wording.
    */
   replyMode?: ReplyMode;
+  /** Card tutor: the card the child is on and what they have shown they know. Written by FastAPI only. */
+  cards?: Record<string, unknown>;
 };
 
 const key = (id: string) => `voice:rtc:${id}`;

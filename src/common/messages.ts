@@ -15,6 +15,7 @@ export const MSG = {
   /** The AI is busy or did not answer. Never blame the textbook: the topic may well be in it. */
   ragFail: "Sorry, I'm a little busy right now. Please ask me that again in a moment.",
   authExpired: "Your session expired. Please sign in again to continue voice tutoring.",
+  notYourChapter: "This chapter is not in your subjects. Please open a chapter from My Learning, and we can start.",
   ttsFail: "I have an answer, but I couldn't speak it. Check the transcript.",
   webrtcFail: "We couldn't start the voice connection. Tap Start Talking to try again.",
   micDenied: "I need the microphone to hear you. Allow it in your browser, then try again.",

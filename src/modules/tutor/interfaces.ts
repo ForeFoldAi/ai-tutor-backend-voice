@@ -79,6 +79,8 @@ export type RagVoiceMeta = {
   affect_trajectory?: string[];
   /** SymPy answer to the check question the reply ended on (math only). */
   quiz_expected?: string;
+  /** When each step of the answer ended, in ms from its start. */
+  timing?: Record<string, number>;
 };
 
 /** Textbook figure payload from FastAPI related_images events. */

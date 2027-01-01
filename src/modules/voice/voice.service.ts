@@ -16,7 +16,7 @@ import { SessionOwnershipService } from "../conversation/session-ownership.servi
 import { ConversationSummaryService } from "../conversation/conversation-summary.service";
 import { appendStudentLog } from "../conversation/conversation-memory.service";
 import { ProgressService } from "../progress/progress.service";
-import { type LessonBuildResult, RagClient, RagAuthError, RagResult, mergeImages } from "../rag/rag.client";
+import { type CardTurn, type LessonBuildResult, RagClient, RagAuthError, RagResult, mergeImages } from "../rag/rag.client";
 import type { QuizItem, RagRelatedImage } from "../tutor/interfaces";
 import { AnswerEvaluatorService, gradeNumeric } from "../tutor/answer-evaluator.service";
 import { nextDifficulty } from "../tutor/difficulty-manager.service";
@@ -53,6 +53,8 @@ import {
   afterExplainBack,
   afterHook,
   openLead,
+  screenText,
+  mainAnswered,
   currentCheck,
   currentInteractive,
   currentScene,
@@ -68,6 +70,7 @@ import {
   jumpToStep,
   lessonCard,
   lessonCommand,
+  isBack,
   lessonContextForChat,
   isChapterSummaryRequest,
   isSmallTalk,
@@ -140,6 +143,7 @@ import {
   postprocessTranscript,
   stripLeadIn,
   stripPromptLeak,
+  soundsUnfinished,
   trimTrailingHang,
   expectsNumericAnswer,
   fixNumberHomophones,
@@ -155,6 +159,8 @@ function isBareAck(text: string): boolean {
 
 /** After a barge-in, this long the student's words skip the echo window and the unsure-STT drop. */
 const BARGE_GRACE_MS = 6000;
+/** The tutor offered something to look at, so "okay" may bring it. */
+const OFFERS_TO_SHOW = /\b(?:example|picture|diagram|figure|show|see|lab|activity|experiment)\b[^.!?]*\?/i;
 import { WhisperSttProvider } from "./providers/whisper.stt";
 import { TtsProvider } from "./providers/tts.provider";
 import { FillerIntent, PreparedFiller, ThinkingFillerService } from "./thinking-filler.service";
@@ -162,6 +168,8 @@ import { resolveFillerPlan, type FillerPlan } from "./filler-mode";
 import { WebrtcService } from "./webrtc.service";
 import { IVoiceProvider, VoiceSessionHandle } from "./interfaces/voice-provider";
 import { randomUUID } from "crypto";
+import { appendFile } from "fs/promises";
+import { mark, timeline, type Clock } from "./timeline";
 import { instanceId } from "../../common/instance-id";
 
 type Emit = (event: string, payload?: Record<string, unknown>) => void;
@@ -202,6 +210,8 @@ type Live = {
   fillerEndsAt: number;
   /** True once the real answer's first PCM frame is on the wire. */
   answerAudioStarted: boolean;
+  /** Steps of the turn in flight, from the student's last sound. */
+  clock?: Clock;
   /** Start of the turn in flight, for time-to-first-audio. */
   turnStartedAt: number;
   /** Time-to-first-audio of the turn in flight. */
@@ -218,11 +228,17 @@ type Live = {
   turnQ: Promise<void>;
   /** Epoch ms the tutor last finished speaking (echo window). */
   lastSpokeAt: number;
+  /** When the words now being captured began. */
+  startedAt: number;
   /** Epoch ms the student last cut the tutor off; the words that did it are real speech, not echo. */
   bargedAt: number;
   /** Audio of the last dispatched utterance until reply audio starts; resumed speech merges into it. */
   pendingPcm: Int16Array | null;
   pendingAt: number;
+  /** The call as it was before the last utterance: put back when more words turn out to belong to it. */
+  before?: Pick<VoiceSession, "lesson" | "tutor" | "recentMessages">;
+  /** The last turn shown by then: later ones belong to the half sentence. */
+  beforeTurnId?: number;
   /** Bumped per dispatched/merged utterance so a superseded one is dropped after STT. */
   utterGen: number;
   /** Current capture continues an already-accepted utterance, so its own voiced length doesn't gate it. */
@@ -339,6 +355,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   private readonly live = new Map<string, Live>();
   private current: string | null = null;
   private draining = false;
+  /** Set once the server runs; tests write no file. */
+  private timelineFile = "";
 
   constructor(
     private readonly memory: ConversationMemoryService,
@@ -357,6 +375,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
 
   async onModuleInit(): Promise<void> {
     loadSilero().catch((err) => this.log.warn(`silero preload: ${err}`));
+    this.timelineFile = config.timelineFile;
   }
 
   async startSession(): Promise<VoiceSessionHandle> {
@@ -412,6 +431,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     });
     // No-op once warm; without VOICE_INTERNAL_TOKEN this is the first chance (needs a student JWT).
     this.filler.warm(opts.token);
+    // Bounded (EDGE_TTS_TIMEOUT_MS) and never throws: just after a restart the textbook search is
+    // still loading, and the student should see "Connecting" rather than wait for a first answer.
+    await this.tts.warm(opts.token, opts.scope);
     this.current = id;
     return session;
   }
@@ -468,6 +490,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       turnUtterance: "",
       turnQ: Promise.resolve(),
       lastSpokeAt: 0,
+      startedAt: 0,
       bargedAt: 0,
       pendingPcm: null,
       pendingAt: 0,
@@ -580,26 +603,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (hadStart) {
       live.chunks = [...live.preroll, samples];
       live.preroll = [];
-      if (
-        live.pendingPcm &&
-        Date.now() - live.pendingAt < config.vadMergeMs &&
-        !live.speaking &&
-        !this.fillerAudible(live) &&
-        // A cough/echo must not abort the turn already being answered.
-        pcmSpeechRms(samples) >= config.sttMinSpeechRms
-      ) {
-        // Student was only pausing — drop the half-question turn and answer both halves as one.
-        live.chunks = [live.pendingPcm, samples];
-        live.pendingPcm = null;
-        live.merged = true;
-        live.utterGen += 1;
-        live.abort.abort();
-        live.abort = new AbortController();
-        live.turnId += 1;
-        live.turnActive = false;
-        this.clearFiller(live);
-        voiceLog("utterance_merged", { sessionId: live.sessionId });
-      }
+      live.startedAt = Date.now();
+      // A cough/echo must not abort the turn already being answered.
+      if (pcmSpeechRms(samples) >= config.sttMinSpeechRms) this.joinHalves(live);
       // A cough or a door must not cancel the answer being prepared: wait until enough voice is heard.
       if (
         live.turnActive &&
@@ -624,6 +630,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (live.unconfirmed && live.vad.voicedMs >= config.sttMinVoicedMs) {
         live.unconfirmed = false;
         live.emit("student_started_speaking");
+        // The first frame of the second sentence is often nearly silent: join it now that it is heard.
+        // Without this "My brother hits me every day. I am scared." was answered as "I am scared."
+        if (loudestRms(concat(live.chunks)) >= config.sttMinSpeechRms && this.joinHalves(live)) return;
         if ((live.speaking || live.turnActive) && loudestRms(concat(live.chunks)) >= config.sttMinSpeechRms) {
           void this.interruptSession(live.sessionId);
         }
@@ -638,6 +647,22 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (hadStop && !restarted) this.endUtterance(live);
   }
 
+  /** The student was only pausing: drop the half-question turn and answer both halves as one. */
+  private joinHalves(live: Live): boolean {
+    if (!live.pendingPcm || live.startedAt - live.pendingAt >= config.vadMergeMs || live.speaking || this.fillerAudible(live)) return false;
+    live.chunks = [live.pendingPcm, ...live.chunks];
+    live.pendingPcm = null;
+    live.merged = true;
+    live.utterGen += 1;
+    live.abort.abort();
+    live.abort = new AbortController();
+    live.turnId += 1;
+    live.turnActive = false;
+    this.clearFiller(live);
+    voiceLog("utterance_merged", { sessionId: live.sessionId });
+    return true;
+  }
+
   private endUtterance(live: Live): void {
     if (live.unconfirmed) {
       // Only noise: the client was never told, and the answer being prepared carries on.
@@ -648,6 +673,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       return;
     }
     live.emit("student_stopped_speaking");
+    if (!live.merged && loudestRms(concat(live.chunks)) >= config.sttMinSpeechRms) this.joinHalves(live);
     const merged = trimTrailingHang(concat(live.chunks), config.vadHangMs, 300, PCM_SAMPLE_RATE);
     live.chunks = [];
     const continuation = live.merged;
@@ -656,8 +682,16 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     // The echo window must not swallow the words that cut the tutor off: a one-word "Stop."
     // ends well inside it and was dropped whole (live voice test 2026-12-21).
     const justBarged = Date.now() - live.bargedAt < BARGE_GRACE_MS;
-    if (tooBrief || (!justBarged && Date.now() - live.lastSpokeAt < config.sttPostPlaybackMs)) {
-      if (tooBrief) voiceLog("utterance_dropped", { sessionId: live.sessionId, voicedMs: live.vad.lastVoicedMs });
+    // Counted from where the words began: "Six." said right after the question ended inside the window and was lost.
+    const echoTail = !justBarged && live.startedAt - live.lastSpokeAt < config.sttPostPlaybackMs;
+    if (tooBrief || echoTail) {
+      voiceLog("utterance_dropped", { sessionId: live.sessionId, voicedMs: live.vad.lastVoicedMs, ...(tooBrief ? {} : { dropReason: "echo" }) });
+      // A child's soft "What is cube…" scores as too brief: kept for the words that follow, never answered alone.
+      if (tooBrief && !live.turnActive && loudestRms(merged) >= config.sttMinSpeechRms) {
+        live.pendingPcm = merged;
+        live.pendingAt = Date.now();
+        live.before = undefined; // never answered: nothing to put back
+      }
       live.vad.reset();
       // Client left PROCESSING after student_stopped — release it; no LLM turn.
       live.emit("ai_stopped_processing");
@@ -665,8 +699,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
     live.pendingPcm = merged;
     live.pendingAt = Date.now();
+    if (!continuation) live.before = undefined; // an older one would put the call back too far
     const gen = ++live.utterGen;
-    void this.enqueueTurn(live.sessionId, () => this.handleUtterance(live.sessionId, merged, gen));
+    void this.enqueueTurn(live.sessionId, () => this.handleUtterance(live.sessionId, merged, gen, continuation));
   }
 
   /**
@@ -775,11 +810,24 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     await this.memory.drop(sessionId);
   }
 
-  private async handleUtterance(sessionId: string, pcm: Int16Array, gen = 0): Promise<void> {
+  /**
+   * The student stopped in the middle of a sentence ("What is the…"): give them time to think.
+   * Resolves early, as superseded, when they go on.
+   */
+  private async waitForMore(live: Live, superseded: () => boolean): Promise<void> {
+    const until = live.pendingAt + config.unfinishedWaitMs;
+    while (!superseded() && Date.now() < until && this.live.has(live.sessionId)) await new Promise((r) => setTimeout(r, 40));
+  }
+
+  private async handleUtterance(sessionId: string, pcm: Int16Array, gen = 0, continuation = false): Promise<void> {
     const live = this.live.get(sessionId);
     const superseded = () => gen > 0 && !!live && live.utterGen !== gen;
     if (superseded()) return;
     const t0 = Date.now();
+    if (live) {
+      live.clock = { start: live.pendingAt - config.vadHangMs, marks: [["silence", live.pendingAt]] };
+      if (t0 - live.pendingAt > 20) mark(live.clock, "queue", t0);
+    }
     // Don't emit ai_started_processing here — that marks "Composing" on the client.
     // Wait until runTurn (real LLM) so noise/empty STT never shows composing.
     const session = await this.memory.get(sessionId);
@@ -787,6 +835,16 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       live?.emit("ai_stopped_processing");
       live?.emit("voice_error", { message: MSG.sessionLost });
       return;
+    }
+    if (live) {
+      // "I understood." moved the lesson on, then "Next." came: both are one reply to the step before.
+      if (continuation && live.before) {
+        Object.assign(session, live.before);
+        // The first half may already be on screen with its own reply: both halves are answered as one now.
+        for (let id = (live.beforeTurnId ?? live.turnId) + 1; id <= live.turnId; id++) live.emit("turn_replaced", { turnId: id });
+      }
+      live.beforeTurnId = live.turnId;
+      live.before = structuredClone({ lesson: session.lesson, tutor: session.tutor, recentMessages: session.recentMessages });
     }
     session.state = "PROCESSING";
     await this.memory.save(session);
@@ -819,6 +877,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       await this.speak(sessionId, MSG.sttFail);
       return;
     }
+    mark(live?.clock, "speech to text");
     voiceLog("stt", { sessionId, studentId: session.studentId, sttMs: Date.now() - t0, sttProvider: provider, sttConfidence: confidence });
     if (superseded()) return;
     text = stripTrailingStop(fixNumberHomophones(stripLeadIn(stripPromptLeak(postprocessTranscript(text, session.scope.subject), lastAssistant)), expectNumber));
@@ -840,6 +899,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       // Real speech was heard but not used: say so, or the student repeats blindly.
       if (text && (unsure || echo)) live?.emit("utterance_ignored", { reason: echo ? "echo" : "unclear" });
       return;
+    }
+    if (live && !command && soundsUnfinished(text)) {
+      voiceLog("utterance_unfinished", { sessionId });
+      await this.waitForMore(live, superseded);
+      if (superseded()) return;
+      mark(live.clock, "unfinished wait");
     }
     // Phase 3 #17: "slower", "repeat that", "stop" steer the call — no LLM, no misreading as a question.
     if (command) {
@@ -939,6 +1004,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     }
 
     if (live) live.turnActive = true;
+    const clock: Clock = live?.clock ?? { start: t0, marks: [] }; // typed: counted from the message
+    if (live) live.clock = clock;
+    let backendSteps: Record<string, number> | undefined;
 
     const history = session.recentMessages;
     const chapterName = session.scope.chapterNames[0] || session.scope.chapter || "";
@@ -1016,8 +1084,24 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     /** Asked of the chat instead of the utterance ("one more" does not say of what). */
     let lessonAsk = "";
     let lessonHandled = false;
+    /** The front tutor's reply to small talk; the textbook, labs and quizzes stay out of it. */
+    let smallTalk = "";
+    /** The card tutor's turn, for a chapter that has lesson cards. */
+    let cards: CardTurn | null = null;
 
     try {
+      const oldLessonRuns = !!live?.lessonWait || (!!session.lesson && !session.lesson.paused && session.lesson.phase !== "done");
+      if (config.cardTutor && !opts.synthetic && !opts.imageIds?.length && !opts.lessonReady && !recall && !oldLessonRuns) {
+        cards = await this.askCards(session, live, utterance, signal, turnId);
+        if (cards) {
+          session.cards = cards.state ?? undefined;
+          // The cards ask and mark their own questions; old quizzes and labs stay out of it.
+          if (session.tutor.awaitingAnswer) setQuiz(session, []);
+          action = cards.kind === "look" ? "EXPLAIN" : "CONTINUE_LESSON";
+          ragFollowup = "none";
+          speech.holdPanel = true; // only the card's own picture
+        }
+      }
       // Graded up front so a statement about something else ("India became independent
       // in 1956") is answered normally instead of being marked a wrong quiz answer.
       let quizGrades: QuizGrade[] | null = null;
@@ -1042,8 +1126,18 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       // set, so the tutor still expects the real answer next turn.
       // Topic lesson mode: "start topic 4" / "next topic" / "Explain <topic title>" opens a
       // step-by-step lesson; while one runs, replies are its answers, commands or side questions.
+      // Lesson mode opens a topic for any question, so small talk is looked for first. A running
+      // lesson reads its own answers and passes small talk on to the chapter tutor (a second check cost 1 to 2 s).
+      // Otherwise the chapter tutor answers small talk itself, as fast as this check would take.
+      const frontFits =
+        config.frontTutor && session.replyMode === "lesson" && !opts.synthetic && !opts.imageIds?.length && !recall &&
+        !cards && !session.tutor.awaitingAnswer && (action === "ANSWER" || action === "EXPLAIN");
+      const lessonRuns = !!live?.lessonWait || (!!session.lesson && !session.lesson.paused && session.lesson.phase !== "done");
+      if (frontFits && !lessonRuns && !isTopicRequest(utterance)) {
+        smallTalk = await this.askFront(session, live, utterance, signal, turnId);
+      }
       const lessonOut =
-        !recall && (!opts.synthetic || opts.lessonReady)
+        !cards && !recall && !smallTalk && (!opts.synthetic || opts.lessonReady)
           ? await this.lessonTurn(session, utterance, live, speech, turnId, signal, opts.lessonReady)
           : null;
       if (lessonOut && "resume" in lessonOut) {
@@ -1051,19 +1145,36 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         lessonAsk = lessonOut.ask || "";
         (session as VoiceSession & { lessonContext?: string }).lessonContext = lessonOut.lessonContext;
       }
-      if (lessonOut && "reply" in lessonOut) {
+      if (lessonRuns) mark(clock, "lesson");
+      if (cards?.resume) lessonResume = cards.resume;
+      if (cards && cards.kind !== "look") {
+        lessonHandled = true;
+        reply = cards.say;
+        mark(clock, "answer");
+        this.streamSay(live, session, speech, reply);
+        speech.holdPanel = false;
+        if (cards.show) this.emitMathLesson(live, speech, signal, cards.show, "");
+      } else if (lessonOut && "reply" in lessonOut) {
         lessonHandled = true;
         action = lessonOut.action;
         reply = lessonOut.reply;
         tail = lessonOut.tail;
         if (session.tutor.awaitingAnswer) setQuiz(session, []);
+      } else if (smallTalk) {
+        action = "ANSWER";
+        reply = smallTalk;
+        mark(clock, "answer");
+        this.streamSay(live, session, speech, smallTalk);
       } else if (recall) {
         action = "RECALL";
         reply = await this.recall.answer(utterance, history, session.summary, session.studentLog);
-      } else if (dialogueAct && action !== "EVALUATE" && !lessonAsk) {
+      } else if (dialogueAct && !cards && action !== "EVALUATE" && !lessonAsk) {
         // LLM-first: closing / ack / intro — skip rewriter + chapter RAG.
         // Not used while EVALUATE is active ("yes" must still be graded).
         action = "ANSWER";
+        // "My name is Ravi", "bye": nothing to explore. "Okay" only when one was just offered.
+        const offer = history.filter((t) => t.role === "assistant").at(-1)?.content ?? "";
+        if (dialogueAct !== "ack" || !OFFERS_TO_SHOW.test(offer)) speech.holdPanel = true;
         if (closingReveal) this.streamSay(live, session, speech, closingReveal);
         const rag = await this.streamRag({
           session,
@@ -1081,6 +1192,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         pages = rag.pages;
         reply = `${closingReveal} ${rag.answer}`.trim();
         if (rag.voiceMeta) this.applyVoiceMeta(session, rag.voiceMeta, live);
+        backendSteps = rag.voiceMeta?.timing;
         checkExpected = rag.voiceMeta?.quiz_expected || "";
         if (!reply) reply = MSG.didntCatch;
       } else if (action === "START_QUIZ" && !lessonAsk) {
@@ -1154,7 +1266,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           student: utterance,
           classLevel: session.scope.classLevel,
           lesson: history
-            .filter((t) => t.role === "assistant")
+            // A reply to a child in danger is no lesson: "36." was marked with "I am glad you told me".
+            .filter((t) => t.role === "assistant" && !/childline/i.test(t.content))
             .slice(-2)
             .map((t) => t.content)
             .join(" "),
@@ -1181,6 +1294,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         pages = rag.pages;
         reply = rag.answer;
         if (rag.voiceMeta) this.applyVoiceMeta(session, rag.voiceMeta, live);
+        backendSteps = rag.voiceMeta?.timing;
         checkExpected = rag.voiceMeta?.quiz_expected || "";
         if (!reply) reply = MSG.ragFail;
         // Only swap in the canned refusal while nothing has been spoken yet.
@@ -1210,7 +1324,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         delete (session as VoiceSession & { lessonContext?: string }).lessonContext;
       }
       // The lesson asks its own questions: no extra check-ins while one is running.
-      const inLesson = lessonHandled || (!!session.lesson && !session.lesson.paused && session.lesson.phase !== "done");
+      const inLesson = !!cards || lessonHandled || (!!session.lesson && !session.lesson.paused && session.lesson.phase !== "done");
 
       session.tutor.turnsSinceCheck += 1;
       const skipScriptedQuiz =
@@ -1218,6 +1332,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         replyIntent === "CLOSING" ||
         replyIntent === "DONT_KNOW" ||
         !!dialogueAct ||
+        !!smallTalk ||
         action === "SIMPLIFY" ||
         isBareAcknowledgement(utterance);
       const scriptedQuiz =
@@ -1338,9 +1453,70 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       // otherwise leave the timer armed to speak over the next one.
       if (live) {
         live.turnActive = false;
+        live.clock = undefined;
         this.clearFiller(live);
       }
+      if (!opts.synthetic && clock.marks.some(([step]) => step === "voice")) {
+        const line = timeline(clock, backendSteps);
+        this.log.log(`timeline ${smallTalk ? "small talk" : action}: ${line}`);
+        if (this.timelineFile) {
+          void appendFile(this.timelineFile, `${new Date().toISOString()} ${smallTalk ? "small talk" : action}: ${line}\n`).catch(() => undefined);
+        }
+      }
     }
+  }
+
+  /** The card tutor's turn, or null when this chapter has no cards (or they are finished) and the old tutor answers. */
+  private async askCards(
+    session: VoiceSession,
+    live: Live | undefined,
+    utterance: string,
+    signal: AbortSignal | undefined,
+    turnId: number,
+  ): Promise<CardTurn | null> {
+    const turn = await this.rag.cards({
+      token: session.accessToken,
+      query: utterance,
+      scope: session.scope,
+      history: session.recentMessages,
+      state: session.cards,
+      signal,
+    });
+    mark(live?.clock, "card tutor");
+    if (turn.kind === "wait" && live?.pendingPcm) {
+      // Spoken and cut short: words that follow join these and replace this turn.
+      await this.waitForMore(live, () => !turnStillActive(signal, turnId, live.turnId));
+      mark(live.clock, "unfinished wait");
+    }
+    if (signal?.aborted) throw new Error("turn cut");
+    if (turn.kind === "off") return null;
+    this.log.log(`card tutor ${turn.move} on ${turn.state?.card || "no card yet"}`);
+    return turn;
+  }
+
+  /** The front tutor's reply when the words are only small talk, else "" and the full tutor answers. */
+  private async askFront(
+    session: VoiceSession,
+    live: Live | undefined,
+    utterance: string,
+    signal: AbortSignal | undefined,
+    turnId: number,
+  ): Promise<string> {
+    const turn = await this.rag.front({
+      token: session.accessToken,
+      query: utterance,
+      scope: session.scope,
+      history: session.recentMessages,
+      signal,
+    });
+    mark(live?.clock, "front tutor");
+    if (turn.kind === "wait" && live && live.pendingPcm) {
+      // Spoken and cut short: words that follow join these and replace this turn.
+      await this.waitForMore(live, () => !turnStillActive(signal, turnId, live.turnId));
+      mark(live.clock, "unfinished wait");
+    }
+    if (signal?.aborted) throw new Error("turn cut");
+    return turn.kind === "say" ? turn.say : "";
   }
 
   /**
@@ -1370,7 +1546,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
 
   /** A second wrong answer: the idea taught another way with a new question. Null = give the answer. */
   private async teachAgain(session: VoiceSession, s: LessonState, answer: string, signal?: AbortSignal): Promise<TeachAgain | null> {
-    if (s.attempts !== 1) return null;
+    if (s.attempts !== 1 || mainAnswered(s, answer)) return null;
     const check = activeCheck(s);
     return this.rag.teachAgain(
       session.accessToken, session.scope, { question: check.question, expected: check.answer, answer, lesson: taughtText(s) }, signal,
@@ -1454,6 +1630,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       return { resume: resumePrompt(at), lessonContext: lessonContextForChat(at) };
     }
 
+    // A plain sum ("what is 7 times 8") is answered; it opens no lesson.
+    if (!active && !lessonReady && !isTopicRequest(utterance) && arithmeticAnswer(`${utterance}?`)) return null;
     const lessonMode = session.replyMode === "lesson" && !active;
     if ((!choice && isTopicRequest(utterance) && !(active && isStepRequest(utterance))) || lessonMode) {
       // Lesson mode: an ordinary question ("what is urbanisation?") opens the topic that teaches it.
@@ -1517,6 +1695,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (lessonMode && isExplicitTopicRequest(utterance)) return { reply: WHICH_TOPIC_SPEECH, tail: "", action: "ASK_QUESTION" };
     if (!active || !lesson) return null;
 
+    if (isBack(utterance)) {
+      return this.lessonReply(session, live, speech, turnId, { state: lesson, say: `Welcome back! ${resumePrompt(lesson)}`, showFigures: false }, "");
+    }
     const cmd = lessonCommand(utterance);
     if (cmd === "stop" || choice === "stop") {
       session.lesson = { ...lesson, paused: true };
@@ -1572,8 +1753,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         const check = currentCheck(lesson);
         if (!check) break;
         const half = yesNoFirst(lesson, utterance, check.question, check.expected);
-        if (cmd === "next") out = advance(markWeak(lesson), `Okay. The answer is: ${bare(check.expected)}.`);
-        else if (cmd === "repeat") out = repeatStep(lesson);
+        // "Continue" after a break means go on with the lesson; only "next" or "skip" gives the question up.
+        if (cmd === "next" && /\b(?:continue|carry on|go on)\b/i.test(utterance)) {
+          out = askAgain(lesson);
+          out = { ...out, say: `${out.say} If you want to leave it, say "skip".` };
+        } else if (cmd === "next") out = advance(markWeak(lesson), `Okay. The answer is: ${bare(check.expected)}.`);
+        else if (cmd === "repeat") out = repeatStep(lesson, utterance);
         else if (cmd === "example" && wantsNewExamples(utterance)) return moreExamples();
         else if (cmd === "example") out = exampleFor(lesson);
         else if (cmd === "hint") out = hintFor(lesson);
@@ -1607,14 +1792,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       case "ready":
         if (choice === "next") out = advance(lesson, "Great, let's go on.");
         else if (choice === "more") return moreExamples();
-        else if (choice === "repeat") out = repeatStep(lesson);
+        else if (choice === "repeat") out = repeatStep(lesson, utterance);
         else if (choice === "unclear") out = readyAgain(lesson);
         else return resumeSide(); // a question or remark of its own: answered, then asked again
         break;
       case "explain_back": {
         const pts = lesson.plan.explain_back.points;
         if (cmd === "next" || isDontKnow(utterance)) out = afterExplainBack(lesson, pts, 0);
-        else if (cmd === "repeat") out = repeatStep(lesson);
+        else if (cmd === "repeat") out = repeatStep(lesson, utterance);
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else if (isEmptyReply(utterance, lesson.plan.explain_back.prompt)) out = askAgain(lesson);
         else {
@@ -1629,7 +1814,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         const half = q ? yesNoFirst(lesson, utterance, q.question, q.answer_points.join(" ")) : null;
         if (!q) out = finish(lesson);
         else if (cmd === "next" || isDontKnow(utterance)) out = afterExam(lesson, q.answer_points, 0, { reveal: true });
-        else if (cmd === "repeat") out = repeatStep(lesson);
+        else if (cmd === "repeat") out = repeatStep(lesson, utterance);
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else if (half) out = half === "WRONG" ? afterExam(lesson, q.answer_points, 0) : half;
         else if (isEmptyReply(utterance, q.question)) out = askAgain(lesson);
@@ -1859,6 +2044,11 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       voiceLog("lesson_complete", { sessionId: session.id, topic: state.topicTitle, correct: state.correct, asked: state.asked });
     }
     const reply = spokenAlready ? `${spokenAlready} ${out.say}` : out.say;
+    const shown = state && live ? screenText(state, reply) : undefined;
+    if (shown) {
+      speech.displayText = shown;
+      live!.emit("transcript", formattedAssistantTranscript(turnId, shown));
+    }
     // Already-spoken text is not said again: only the rest goes out as the tail.
     return { reply, tail: speech.dispatched > 0 ? out.say : "", action: state?.phase === "check" ? "EXPLAIN" : "ASK_QUESTION" };
   }
@@ -2250,9 +2440,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (signal?.aborted) throw err;
       if (err instanceof RagAuthError) {
         this.log.warn("assistant stream auth expired");
-        this.emitAuthExpired(live);
-        if (committed) this.streamSay(live, session, speech, MSG.authExpired);
-        return { answer: MSG.authExpired, retrievedIds: [], pages: [], images: [], ms: 0 };
+        const refused = this.refused(live, err);
+        if (committed) this.streamSay(live, session, speech, refused);
+        return { answer: refused, retrievedIds: [], pages: [], images: [], ms: 0 };
       }
       this.log.warn(`assistant stream ${err}`);
       return this.failMidStream(live, session, speech, committed || spoken > 0, said, MSG.llmFail);
@@ -2269,8 +2459,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (ask.signal?.aborted) throw err;
       if (err instanceof RagAuthError) {
         this.log.warn("assistant auth expired");
-        this.emitAuthExpired(live);
-        return { answer: MSG.authExpired, retrievedIds: [], pages: [], images: [], ms: 0 };
+        return { answer: this.refused(live, err), retrievedIds: [], pages: [], images: [], ms: 0 };
       }
       this.log.warn(`assistant ${err}`);
       return { answer: MSG.llmFail, retrievedIds: [], pages: [], images: [], ms: 0 };
@@ -2318,7 +2507,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       fillerPhrasePlayed: live?.lastFillerPhrase || session.lastFillerPhrase,
       affectTrajectory: session.affectTrajectory,
       imageIds,
-      prefersShort: session.prefersShort,
+      prefersShort: session.prefersShort || !!session.cards, // beside the cards a long answer loses the child
       difficulty: session.tutor.difficulty,
       correctStreak: session.tutor.consecutiveCorrect,
       wrongStreak: session.tutor.consecutiveIncorrect,
@@ -2359,6 +2548,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     try {
       const result = await this.rag.askStream(ask, {
         onSentence: (sentence) => {
+          mark(live.clock, "answer");
           if (heldBack) return;
           if (spoken === 0 && opts.guardNotFound && NOT_IN_CHAPTER.test(sentence)) {
             heldBack = true;
@@ -2405,9 +2595,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (signal?.aborted) throw err;
       if (err instanceof RagAuthError) {
         this.log.warn("rag stream auth expired");
-        this.emitAuthExpired(live);
-        if (committed) this.streamSay(live, session, speech, MSG.authExpired);
-        return { answer: MSG.authExpired, retrievedIds: [], pages: [], images: [], ms: 0 };
+        const refused = this.refused(live, err);
+        if (committed) this.streamSay(live, session, speech, refused);
+        return { answer: refused, retrievedIds: [], pages: [], images: [], ms: 0 };
       }
       this.log.warn(`rag stream ${err}`);
       return this.failMidStream(live, session, speech, committed || spoken > 0, said);
@@ -2437,6 +2627,13 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     return { answer: failLine, retrievedIds: [], pages: [], images: [], ms: 0 };
   }
 
+  /** What the student hears when the server refused. Signing in again only helps when the login ran out. */
+  private refused(live: Live | undefined, err: RagAuthError): string {
+    if (err.status === 403) return MSG.notYourChapter;
+    this.emitAuthExpired(live);
+    return MSG.authExpired;
+  }
+
   private emitAuthExpired(live: Live | undefined): void {
     live?.emit("token_expired", { message: MSG.authExpired });
   }
@@ -2461,7 +2658,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     if (!this.panelTurnOk(live, speech, signal) || !lesson) return;
     // Spoken maths answers come with a laid-out transcript (Formula / Given / Working / Answer).
     const laidOut = typeof lesson.displayAnswer === "string" ? lesson.displayAnswer.trim() : "";
-    if (laidOut && speech.turnId > 0) {
+    if (laidOut && speech.turnId > 0 && !speech.displayText) {
       speech.displayText = laidOut;
       live!.emit("transcript", formattedAssistantTranscript(speech.turnId, laidOut));
     }
@@ -2509,8 +2706,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (ask.signal?.aborted) throw err;
       if (err instanceof RagAuthError) {
         this.log.warn("rag auth expired");
-        this.emitAuthExpired(live);
-        return { answer: MSG.authExpired, retrievedIds: [], pages: [], images: [], ms: 0 };
+        return { answer: this.refused(live, err), retrievedIds: [], pages: [], images: [], ms: 0 };
       }
       this.log.warn(`rag ${err}`);
       return { answer: MSG.ragFail, retrievedIds: [], pages: [], images: [], ms: 0 };
@@ -2604,8 +2800,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
   ): Promise<PreparedSpeech | null> {
     const say = speakable(chunk);
     if (!say) return Promise.resolve(null);
-    return this.tts.synthesize(say, session.accessToken, session.speechRateOffset ?? 0).then(
-      ({ pcm, sampleRate }) => ({ say, pcm, sampleRate }),
+    return this.tts.synthesize(say, session.accessToken, session.speechRateOffset ?? 0, true).then(
+      (audio) => ({ say, ...audio }),
       (err) => {
         if (/http 401|http 403/.test(String(err))) {
           this.emitAuthExpired(live);
@@ -2646,12 +2842,12 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       if (cancelled()) return false;
     }
     const at16 = resample(prepared.pcm, prepared.sampleRate, PCM_SAMPLE_RATE);
-    const packed = packPcm(floatToInt16(at16), PCM_SAMPLE_RATE, false);
     // "Answer ready" is the first frame on the wire, not the reply string:
     // with Edge TTS every chunk is another network round trip, so the student
     // is still waiting long after RAG returned.
     if (!live.answerAudioStarted) {
       live.answerAudioStarted = true;
+      mark(live.clock, "voice");
       live.ttfaMs = Date.now() - live.turnStartedAt;
       live.ttfa.push(live.ttfaMs);
       if (live.ttfa.length > TTFA_SAMPLES) live.ttfa.shift();
@@ -2662,12 +2858,16 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
     // played every sentence twice. Mic uplink already rides the WS and no
     // TURN server is configured, so WS is the one that works behind NAT.
     // Move to the datachannel only if you also drop the WS binary path.
-    live.emitPcm?.(packed);
+    const part: SpokenPart = { text: prepared.say, from: 0, to: 0 };
+    const send = (pcm: Float32Array): void => {
+      live.emitPcm?.(packPcm(floatToInt16(pcm), PCM_SAMPLE_RATE, false));
+      part.to = Math.max(Date.now(), part.to) + (pcm.length * 1000) / PCM_SAMPLE_RATE;
+    };
+    part.from = part.to = Math.max(Date.now(), speech?.parts?.at(-1)?.to ?? 0);
+    send(at16);
     if (speech) {
       live.lastSpeech = speech;
-      const parts = (speech.parts ??= []);
-      const from = Math.max(Date.now(), parts.at(-1)?.to ?? 0);
-      parts.push({ text: prepared.say, from, to: from + (at16.length * 1000) / PCM_SAMPLE_RATE });
+      (speech.parts ??= []).push(part);
     }
     // Mirror spoken text with the audio so the transcript keeps pace.
     if (turnId > 0 && speech && !speech.transcriptFinal) {
@@ -2678,6 +2878,14 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         "transcript",
         assistantTranscript(turnId, speech.spokenText, speech.transcriptAction),
       );
+    }
+    try {
+      for await (const piece of prepared.rest ?? []) {
+        if (cancelled()) return false;
+        send(resample(piece, prepared.sampleRate, PCM_SAMPLE_RATE));
+      }
+    } catch (err) {
+      this.log.warn(`tts sentence cut short: ${err}`);
     }
     return true;
   }

@@ -83,12 +83,22 @@ export const config = {
    */
   sttMinShortConfidence: Number(env("STT_MIN_SHORT_CONFIDENCE", "-0.75")) || -0.75,
   /** Ignore mic after tutor audio ends — speaker echo otherwise becomes a fake turn. */
-  sttPostPlaybackMs: envInt("STT_POST_PLAYBACK_MS", 1000),
+  sttPostPlaybackMs: envInt("STT_POST_PLAYBACK_MS", 250),
   /**
-   * Silence that ends a student turn. Kept short so replies start sooner; a student who
-   * pauses longer mid-question is caught by VAD_MERGE_MS instead of being cut off.
+   * Silence after which the answer is prepared. Short, so replies start soon: a student who goes
+   * on is caught by VAD_MERGE_MS, and one who stops mid-sentence gets VOICE_UNFINISHED_WAIT_MS.
    */
-  vadHangMs: envInt("VAD_HANG_MS", 800),
+  vadHangMs: envInt("VAD_HANG_MS", 350),
+  /** New tutor: lesson cards and one AI that picks each move, for chapters that have cards. Off = the old tutor. */
+  cardTutor: envBool("VOICE_CARD_TUTOR", false),
+  cardTimeoutMs: envInt("VOICE_CARD_TIMEOUT_MS", 4000),
+  /** A quick AI call answers small talk, so only real questions go to the textbook. */
+  frontTutor: envBool("VOICE_FRONT_TUTOR", true),
+  frontTimeoutMs: envInt("VOICE_FRONT_TIMEOUT_MS", 1500),
+  /** Where the time of each turn went, one line per turn, no words. Empty = only in the console. */
+  timelineFile: env("VOICE_TIMELINE_FILE", process.env.NODE_ENV === "production" ? "" : "voice-timeline.log"),
+  /** Extra silence allowed after words that cannot end a sentence ("What is the…"). */
+  unfinishedWaitMs: envInt("VOICE_UNFINISHED_WAIT_MS", 1800),
   /**
    * Speech resumed this soon after a turn ended, before any reply audio, joins that turn.
    * Counted after the VAD_HANG_MS silence, so 3000 tolerates a ~4 s mid-sentence pause; longer
@@ -123,7 +133,7 @@ export const config = {
   naturalCheckins: envBool("VOICE_NATURAL_CHECKINS", false),
   /** Speak each sentence as the LLM writes it instead of waiting for the full answer. */
   streamTts: envBool("VOICE_STREAM_TTS", true),
-  streamFirstChunkChars: envInt("VOICE_STREAM_FIRST_CHUNK_CHARS", 40),
+  streamFirstChunkChars: envInt("VOICE_STREAM_FIRST_CHUNK_CHARS", 15),
   streamChunkChars: envInt("VOICE_STREAM_CHUNK_CHARS", 80),
   sessionTtlSec: envInt("SESSION_TTL_SEC", 1800),
   transcriptRetentionSec: envInt("TRANSCRIPT_RETENTION_SEC", 86400),

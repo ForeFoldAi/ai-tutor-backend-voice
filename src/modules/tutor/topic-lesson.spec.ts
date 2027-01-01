@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as L from "./topic-lesson";
 import { AnswerEvaluatorService, gradeNumeric } from "./answer-evaluator.service";
 import { describe, it } from "node:test";
 import {
@@ -14,6 +15,7 @@ import {
   factPoint,
   finish,
   hookAgain,
+  isBack,
   isDontKnow,
   isTopicRequest,
   jumpToStep,
@@ -22,6 +24,7 @@ import {
   lessonCommand,
   lessonIntro,
   looksLikeSideQuestion,
+  screenText,
   endsWithQuestion,
   dropClosingQuestion,
   splitClosingQuestion,
@@ -119,9 +122,18 @@ describe("lesson commands", () => {
     assert.equal(isDontKnow("I don't know"), true);
     assert.equal(isDontKnow("um, not sure"), true);
     assert.equal(isDontKnow("Iron ore"), false);
+    assert.equal(isDontKnow("It is too hard. I can't do it."), true);
+    for (const t of ["I came back. Continue.", "I'm back", "Teacher, I am back now"]) assert.equal(isBack(t), true, t);
+    for (const t of ["Go back", "I came back to my answer, it is 9"]) assert.equal(isBack(t), false, t);
     assert.equal(looksLikeSideQuestion("What does BPO mean?"), true);
     assert.equal(looksLikeSideQuestion("what do you mean by megacity"), true);
-    assert.equal(looksLikeSideQuestion("Because it was near the coast"), false);
+    for (const ask of [
+      "Still I don't understand. Could you please explain in simple words what is cm and where it used and why you are mentioning cm in the topic of n cubic.",
+      "I don't understand what is cm", "Please tell me what is a layer", "explain what is a unit cube",
+    ])
+      assert.equal(looksLikeSideQuestion(ask), true, ask);
+    for (const reply of ["Because it was near the coast", "I don't get water there so the plants die", "I can explain it, 4 layers of 16", "still closed"])
+      assert.equal(looksLikeSideQuestion(reply), false, reply);
     assert.equal(looksLikeSideQuestion("Is it 1875?"), false);
     assert.equal(looksLikeSideQuestion("Is Gurugram in Haryana?"), true);
   });
@@ -758,5 +770,57 @@ describe("understood, not only finished", () => {
     assert.equal(afterExam({ ...now, exam: 0 }, ["x"], 0, { reveal: true, unchecked: true }).state!.practice!.asked, 5);
     const r = classReady(now)!;
     assert.deepEqual([r.ready, r.asked, r.right, r.practise], [false, 5, 4, ["Part title 1"]]);
+  });
+});
+
+describe("screen board", () => {
+  const board = "We count blocks.\n\n**Side 2 cm**\n1. One layer: 2 × 2 = 4\n\n**Rule:** side × side × side";
+  const withBoard = { ...payload, plan: { ...payload.plan, steps: [{ ...payload.plan.steps[0], clear: true, board }, payload.plan.steps[1]] } } as TopicLessonPayload;
+  it("is shown while the plain words are spoken, and is the text chat's own step", () => {
+    const out = afterHook(startLesson(withBoard)!, "Okay, let's start.");
+    assert.ok(!out.say.includes("2 × 2"), "speech keeps its own words");
+    const shown = screenText(out.state!, out.say)!;
+    assert.ok(shown.startsWith("Okay, let's start.") && shown.includes(board) && shown.includes("**Your turn:** Question 1?"), shown);
+    assert.ok(!shown.includes("Explanation number 1"), shown);
+    const text = afterHook(startLesson(withBoard, "text")!, "");
+    assert.ok(text.say.includes(board));
+    assert.equal(screenText(out.state!, "Not quite. Try again."), undefined);
+    assert.equal(screenText(afterHook(startLesson(payload)!, "").state!, "x"), undefined);
+  });
+});
+
+describe("cubes lesson on the website, 2027-01-01", () => {
+  const step = {
+    title: "Building Cubes", pages: [10], move: "explain", figures: [], connect: "", example: "",
+    explain: "To make a 2 cm cube, you need two layers. So one layer has 4 blocks. For a 3 cm cube, you need three layers. This gives 27 blocks.",
+    key_points: ["Cube sides are equal and meet at 90 degrees."], key_terms: [], misconception: "",
+    reteach: "Look at a 2 cm cube. It has two layers. That is 4 blocks in one layer. Total is 8. Now look at a 3 cm cube. There are three layers. 9 plus 9 plus 9 is 27.",
+    check: { question: "How many 1 cm cubes make a 4 cm cube, and why is the number 64?", answer: "It takes 64 cubes because each of the 4 layers has 16 cubes.",
+      easier: { question: "How many 1 cm cubes are in one layer of a 3 cm cube?", answer: "There are 9 cubes in one layer." } },
+  } as any;
+  const s = { plan: { steps: [step, step] }, step: 0, attempts: 1, phase: "check", asked: 1, correct: 0, weak: [], style: "text", topics: [], topicIndex: 0 } as any;
+  it("the question does not hold its answer", () => assert.equal(L.checkQuestion(step), "How many 1 cm cubes make a 4 cm cube? How do you know?"));
+  it("the first question answered late is right", () => {
+    assert.ok(L.mainAnswered(s, "64 becos 16 and 16 and 16 and 16"));
+    for (const no of ["9", "is it 64?", "not 64", "27"]) assert.ok(!L.mainAnswered(s, no), no);
+    assert.ok(!L.mainAnswered({ ...s, attempts: 0 }, "64"));
+  });
+  it("a hint is about the open question and keeps the answer back", () => {
+    assert.match(L.hintFor(s).say, /For a 3 cm cube, you need three layers\./);
+  });
+  it("understood, next moves on", () => {
+    for (const t of ["I understood.. next..", "I understood. Next.", "Yes, next step.", "got it next", "I understand, go to next"]) assert.equal(L.lessonCommand(t), "next", t);
+    for (const t of ["I understood", "yes 4", "the next number is 8"]) assert.notEqual(L.lessonCommand(t), "next", t);
+  });
+  it("explain again is another way, say that again the same words", () => {
+    const first = { ...s, attempts: 0, style: undefined };
+    assert.match(L.repeatStep(first, "explain again please").say, /^Sure\. Look at a 2 cm cube/);
+    assert.match(L.repeatStep(first, "can you say that again").say, /^Sure\. To make a 2 cm cube/);
+  });
+  it("explain again is laid out", () => {
+    const say = L.repeatStep(s).say;
+    assert.match(say, /^\*\*Look at a 2 cm cube\.\*\*\n- It has two layers\./);
+    assert.match(say, /\n\n\*\*Now look at a 3 cm cube\.\*\*\n- There are three layers\. 9 \+ 9 \+ 9 = 27\./);
+    assert.ok(!/\*\*/.test(L.repeatStep({ ...s, style: undefined }).say));
   });
 });

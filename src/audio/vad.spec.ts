@@ -40,3 +40,20 @@ describe("SileroVad", () => {
     assert.equal(vad.lastVoicedMs, 96);
   });
 });
+
+it("forgets a long silence, so a single word after it is still heard", async () => {
+  const states: number[] = [];
+  const vad = new SileroVad({ infer: async (_f, state) => (states.push(state[0]), { p: 0, state: new Float32Array(state.length).fill(1) }) });
+  await vad.push(new Int16Array(SILERO_WINDOW * 18));
+  assert.deepEqual([states[1], states[15], states[16], states[17]], [1, 1, 0, 1]);
+});
+
+it("each window is sent with the 64 samples before it", async () => {
+  const seen: Float32Array[] = [];
+  const vad = new SileroVad({ infer: async (f, state) => (seen.push(f.slice()), { p: 0, state }) });
+  await vad.push(Int16Array.from({ length: 700 }, (_, i) => i));
+  await vad.push(Int16Array.from({ length: 700 }, (_, i) => 700 + i));
+  assert.deepEqual(seen.map((f) => f.length), [576, 576]);
+  assert.equal(Math.round(seen[1][0] * 32768), 512 - 64);
+  assert.equal(Math.round(seen[1][64] * 32768), 512);
+});

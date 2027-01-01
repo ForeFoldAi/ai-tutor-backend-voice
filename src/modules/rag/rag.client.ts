@@ -19,6 +19,14 @@ export type RagResult = {
   panelCleanAnswer?: string;
 };
 
+/** say: small talk, answered here. wait: not finished. look: the full tutor answers. */
+/** say / wait: speak `say`. look: the textbook tutor answers, then `resume` is asked. off: no cards here. */
+export type CardTurn = {
+  kind: "say" | "wait" | "look" | "off"; say: string; resume: string; move: string;
+  show: Record<string, unknown> | null; state: Record<string, unknown> | null;
+};
+export type FrontTurn = { kind: "say" | "wait" | "look"; say: string };
+
 export type RagAskOptions = {
   token: string;
   query: string;
@@ -58,9 +66,9 @@ export type AssistantAskOptions = {
   imageIds?: string[];
 };
 
-/** FastAPI rejected the bearer token (expired / wrong secret). */
+/** FastAPI refused: 401 the login ran out, 403 the chapter is not one of this student's. */
 export class RagAuthError extends Error {
-  constructor() {
+  constructor(readonly status = 401) {
     super("rag auth");
     this.name = "RagAuthError";
   }
@@ -113,6 +121,7 @@ type NdjsonEvent = {
   affect_primary?: string;
   affect_trajectory?: string[];
   quiz_expected?: string;
+  timing?: Record<string, number>;
 };
 
 function asPanelObject(raw: unknown): Record<string, unknown> | undefined {
@@ -153,6 +162,70 @@ export function mergeImages(prev: RagRelatedImage[], batch: RagRelatedImage[]): 
 @Injectable()
 export class RagClient {
   private readonly log = new Logger(RagClient.name);
+
+  /** The front tutor's decision; every failure is "look", so the full tutor answers. */
+  async front(opts: { token: string; query: string; scope: SessionScope; history: ChatTurn[]; signal?: AbortSignal }): Promise<FrontTurn> {
+    const timeout = AbortSignal.timeout(config.frontTimeoutMs);
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/voice-front`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(config.voiceInternalToken ? { "X-Voice-Token": config.voiceInternalToken } : { Authorization: `Bearer ${opts.token}` }),
+        },
+        body: JSON.stringify({
+          query: opts.query,
+          history: opts.history.slice(-4).map(({ role, content }) => ({ role, content })),
+          class_level: opts.scope.classLevel,
+          subject: opts.scope.subject,
+          chapter: opts.scope.chapter || opts.scope.chapterNames[0] || "",
+        }),
+        signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error(`http ${res.status}`);
+      }
+      const out = (await res.json()) as FrontTurn;
+      if (out.kind === "wait" || (out.kind === "say" && out.say)) return out;
+    } catch (err) {
+      if (!opts.signal?.aborted) this.log.warn(`front tutor: ${err}`);
+    }
+    return { kind: "look", say: "" };
+  }
+
+  /** One turn of the card tutor; on a failure the textbook tutor answers and the child keeps their place. */
+  async cards(opts: {
+    token: string; query: string; scope: SessionScope; history: ChatTurn[]; state?: Record<string, unknown>; signal?: AbortSignal;
+  }): Promise<CardTurn> {
+    const timeout = AbortSignal.timeout(config.cardTimeoutMs);
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/card-tutor`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(config.voiceInternalToken ? { "X-Voice-Token": config.voiceInternalToken } : { Authorization: `Bearer ${opts.token}` }),
+        },
+        body: JSON.stringify({
+          query: opts.query,
+          history: opts.history.slice(-6).map(({ role, content }) => ({ role, content })),
+          class_level: opts.scope.classLevel,
+          subject: opts.scope.subject,
+          chapter: opts.scope.chapter || opts.scope.chapterNames[0] || "",
+          state: opts.state ?? null,
+        }),
+        signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error(`http ${res.status}`);
+      }
+      return (await res.json()) as CardTurn;
+    } catch (err) {
+      if (!opts.signal?.aborted) this.log.warn(`card tutor: ${err}`);
+    }
+    return { kind: opts.state ? "look" : "off", say: "", resume: "", move: "", show: null, state: opts.state ?? null };
+  }
 
   /** Buffered call — unchanged behavior for callers that cannot stream. */
   async ask(opts: RagAskOptions): Promise<RagResult> {
@@ -230,6 +303,11 @@ export class RagClient {
           for (const chunk of sentences.push(ev.content)) handlers.onSentence(chunk);
         }
       }
+      // The words are complete; pictures and labs still follow. Say the last sentence now.
+      if (ev.type === "text_end" && handlers.onSentence) {
+        const rest = sentences.flush();
+        if (rest) handlers.onSentence(rest);
+      }
       if (ev.type === "clean_answer" && ev.content) {
         applyCleanAnswer(ev.content);
       }
@@ -273,6 +351,7 @@ export class RagClient {
           affect_primary: ev.affect_primary,
           affect_trajectory: ev.affect_trajectory,
           quiz_expected: ev.quiz_expected,
+          timing: ev.timing,
         };
       }
     };
@@ -330,7 +409,7 @@ export class RagClient {
       });
       if (!res.ok) {
         this.log.warn(`${label} http ${res.status}`);
-        if (res.status === 401 || res.status === 403) throw new RagAuthError();
+        if (res.status === 401 || res.status === 403) throw new RagAuthError(res.status);
         throw new Error(`${label} failed`);
       }
       bump();

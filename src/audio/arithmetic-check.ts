@@ -16,7 +16,7 @@ const SUP: Record<string, string> = {
   "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
 };
 const NUM = String.raw`(?<![\d,.])\d{1,6}(?![.,]?\d)`;
-const RESULT = String.raw`(\**\s*)(\d{1,3}(?:,\d{2,3})+|\d{1,12})(\s*\**)(?!\d|\s*(?:[\^²³×✕*/·]|\\times|\\cdot|[+\-−]\s*\d))`;
+const RESULT = String.raw`(\**\s*)(\d{1,3}(?:,\d{2,3})+|\d{1,12})(\s*\**)(?!\d|[⁰¹⁴⁵⁶⁷⁸⁹⁻]|\s*(?:[\^²³×✕*/·÷:√(]|\\times|\\cdot|[+\-−]\s*\d))`;
 const EQ = String.raw`\s*(?:=|is|equals|gives(?:\s+you)?|makes)\s*`;
 
 const POWER_RE = new RegExp(
@@ -29,12 +29,12 @@ const POW = String.raw`\d{1,6}(?:\s*\^\s*\{?\s*\d\s*\}?|[²³])?`;
 const MUL = String.raw`(?:×|✕|\*|\\times|\\cdot|·)`;
 const TERM = String.raw`${POW}(?:\s*${MUL}\s*${POW})*`;
 const EXPR = String.raw`${TERM}(?:\s*[+\-−]\s*${TERM})*`;
-const CHAIN_RE = new RegExp(String.raw`(?<![\w^.,{}/])(${EXPR}(?:\s*=\s*${EXPR})+)(?![\w.,]?\d|\s*[/(^×*])`, "g");
+const CHAIN_RE = new RegExp(String.raw`(?<![\w^.,{}/])(${EXPR}(?:\s*=\s*${EXPR})+)(?![\w.,]?\d|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]|\s*[/(^×*÷:√])`, "g");
 
 const MAX_EXP = 30;
-const OP_BEFORE = /(?:(?<!\*)\*|[}×✕/·+\-−(^]|\\times|\\cdot|\\div)$/;
-const OP_BEFORE_CHAIN = /(?:(?<!\*)\*|[}×✕/·+\-−(^=]|\\times|\\cdot|\\div)$/;
-const OP_AFTER = /^(?:\*(?!\*)|[×✕/·+\-−^(]|\\times|\\cdot|\\div)/;
+const OP_BEFORE = /(?:(?<!\*)\*|[}×✕/÷·+\-−(^]|\\times|\\cdot|\\div)$/;
+const OP_BEFORE_CHAIN = /(?:(?<!\*)\*|[}×✕/÷·+\-−(^=]|\\times|\\cdot|\\div)$/;
+const OP_AFTER = /^(?:\*(?!\*)|[×✕/÷·+\-−^(]|\\times|\\cdot|\\div)/;
 
 /** True when the match is one piece of a bigger sum ("5^2 + 12^2 = 169": not "12^2 = 169"). */
 function insideLongerExpression(text: string, start: number, re = OP_BEFORE): boolean {

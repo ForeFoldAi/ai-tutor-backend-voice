@@ -11,7 +11,7 @@ export type DialogueAct = "closing" | "ack" | "intro";
 
 /** End session / thanks / leave — no new quiz. */
 export const CLOSING_RE =
-  /\b(thank\s*you|thanks|thank\s*u|okay?\s*,?\s*got\s+it|i\s+understand\s+now|that'?s\s+all|i'?m\s+done|no\s+more\s+questions?|bye|goodbye|see\s+you|have\s+(?:some\s+)?work|gotta\s+go|got\s+to\s+go)\b/i;
+  /\b(thank\s*you|thanks|thank\s*u|okay?\s*,?\s*got\s+it|i\s+understand\s+now|that'?s\s+all|i'?m\s+done|no\s+more\s+questions?|bye|goodbye|(?<!\bto\s)see\s+you|have\s+(?:some\s+)?work|gotta\s+go|got\s+to\s+go)\b/i;
 
 /** Uncertainty / confusion — never grade as a wrong quiz answer. */
 export const CONFUSION_RE =

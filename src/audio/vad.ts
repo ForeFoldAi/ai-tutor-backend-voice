@@ -5,6 +5,13 @@ export type SileroInfer = (frame: Float32Array, state: Float32Array) => Promise<
 
 export const SILERO_WINDOW = 512;
 const STATE_LEN = 2 * 1 * 128;
+/**
+ * Silero v5 wants the 64 samples before each window in front of it. Without them it scored a child's
+ * "Stop!" and "Six." as silence (0% voiced; 100% and 71% with them, 2027-01-01).
+ */
+const CONTEXT = 64;
+/** Its memory goes stale in silence: a lone "Six." after 5 s of thinking scored 0. Cleared every ~0.5 s of quiet: missed words 14 of 56 → 0. */
+const QUIET_WINDOWS = 16;
 const START_P = 0.5;
 const END_P = 0.35;
 const MODEL_ID = "onnx-community/silero-vad";
@@ -46,6 +53,9 @@ export function loadSilero(): Promise<SileroInfer> {
 
 export class SileroVad {
   private leftover = new Float32Array(0);
+  private context = new Float32Array(CONTEXT);
+  private quiet = 0;
+  private room = 0;
   private state = new Float32Array(STATE_LEN);
   private speaking = false;
   /** Audio heard so far, in ms. Silence is timed by the audio itself: arrival time ends turns early on a network stall. */
@@ -92,9 +102,18 @@ export class SileroVad {
     const events: VadEvent[] = [];
     let o = 0;
     while (o + SILERO_WINDOW <= merged.length) {
-      const frame = merged.subarray(o, o + SILERO_WINDOW);
+      const frame = new Float32Array(CONTEXT + SILERO_WINDOW);
+      frame.set(this.context);
+      frame.set(merged.subarray(o, o + SILERO_WINDOW), CONTEXT);
+      this.context = frame.slice(SILERO_WINDOW);
       const { p, state } = await this.infer(frame, this.state);
-      this.state = new Float32Array(state);
+      this.quiet = p < END_P ? this.quiet + 1 : 0;
+      // Never on a window louder than the room before it: that is the "s" of "Six", and the word was lost.
+      const rms = Math.sqrt(frame.reduce((a, x) => a + x * x, 0) / frame.length);
+      const stale = this.quiet >= QUIET_WINDOWS && rms <= this.room * 1.5 + 1e-4;
+      this.room = this.room * 0.8 + rms * 0.2;
+      if (stale) this.quiet = 0;
+      this.state = stale ? new Float32Array(STATE_LEN) : new Float32Array(state);
       this.clockMs += (SILERO_WINDOW * 1000) / PCM_SAMPLE_RATE;
       events.push(this.step(p, this.clockMs));
       o += SILERO_WINDOW;
@@ -107,6 +126,7 @@ export class SileroVad {
 
   reset(): void {
     this.leftover = new Float32Array(0);
+    this.context = new Float32Array(CONTEXT);
     this.state = new Float32Array(STATE_LEN);
     this.speaking = false;
     this.lastVoiceAt = 0;
