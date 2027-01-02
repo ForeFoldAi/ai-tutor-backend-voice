@@ -582,12 +582,12 @@ export class RagClient {
   }
 
   /** Count a topic as covered after its whole lesson (POST /auth/topic-lesson/complete). */
-  async completeTopic(token: string, scope: SessionScope, topicIndex: number): Promise<void> {
+  async completeTopic(token: string, scope: SessionScope, topicIndex: number, done: { parts?: { key: string; weak: boolean }[]; finished?: boolean } = {}): Promise<void> {
     try {
       await fetch(`${config.tutorApiUrl}/auth/topic-lesson/complete`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ ...this.scopeBody(scope), topic_index: topicIndex }),
+        body: JSON.stringify({ ...this.scopeBody(scope), topic_index: topicIndex, ...done }),
         signal: AbortSignal.timeout(15000),
       });
     } catch (err) {

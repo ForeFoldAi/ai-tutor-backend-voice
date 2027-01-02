@@ -60,6 +60,7 @@ describe("classifyReplyIntent", () => {
 
   it("detects dont know before wrong-answer grading", () => {
     assert.equal(classifyReplyIntent("I don't know.", true), "DONT_KNOW");
+    assert.equal(classifyReplyIntent("i cant say that", true), "DONT_KNOW");
     assert.equal(classifyReplyIntent("I didn't get what you're saying.", true), "DONT_KNOW");
   });
 

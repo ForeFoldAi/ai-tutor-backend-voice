@@ -53,6 +53,7 @@ import {
   afterExplainBack,
   afterHook,
   openLead,
+  stuckLead,
   screenText,
   mainAnswered,
   currentCheck,
@@ -85,6 +86,8 @@ import {
   listStepsOutcome,
   looksLikeSideQuestion,
   parseJumpStep,
+  partAsked,
+  goToPart,
   repeatStep,
   resumePrompt,
   askAgain,
@@ -1632,6 +1635,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
 
     // A plain sum ("what is 7 times 8") is answered; it opens no lesson.
     if (!active && !lessonReady && !isTopicRequest(utterance) && arithmeticAnswer(`${utterance}?`)) return null;
+    // "go to part 3" / "teach me square roots" inside the lesson that has that part.
+    const part = active && lesson && !lessonReady ? partAsked(lesson, utterance) : null;
+    if (part != null) return this.lessonReply(session, live, speech, turnId, goToPart(lesson!, part), "");
     const lessonMode = session.replyMode === "lesson" && !active;
     if ((!choice && isTopicRequest(utterance) && !(active && isStepRequest(utterance))) || lessonMode) {
       // Lesson mode: an ordinary question ("what is urbanisation?") opens the topic that teaches it.
@@ -1655,6 +1661,8 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
           const resumed: LessonState = { ...lesson, paused: false } as LessonState;
           session.lesson = resumed;
           this.stopLessonWait(live, session);
+          if (resolved.start_step != null && resolved.start_step < resumed.plan.steps.length)
+            return this.lessonReply(session, live, speech, turnId, goToPart(resumed, resolved.start_step), "");
           const say =
             resumed.phase === "check" ? `Let's continue topic ${resumed.topicIndex + 1}. ${stepSpeech(resumed)}` : resumePrompt(resumed);
           return this.lessonReply(session, live, speech, turnId, { state: resumed, say, showFigures: true }, "");
@@ -1680,7 +1688,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         if (!signal?.aborted) this.stopLessonWait(live, session);
         this.prefetchTopic(session, state.topicIndex + 1);
         voiceLog("lesson_start", { sessionId: session.id, topic: state.topicTitle, steps: state.plan.steps.length });
-        const first = openingOutcome(state, session.lessonPlace);
+        const first = openingOutcome(state, session.lessonPlace, resolved.start_step);
         if (session.lessonPlace?.topicIndex === state.topicIndex) session.lessonPlace = undefined;
         return this.lessonReply(session, live, speech, turnId, first, opening);
       }
@@ -1730,7 +1738,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       case "hook":
         if (cmd === "next") out = afterHook(lesson, "Okay, let's start.");
         else if (cmd === "repeat") out = hookAgain(lesson);
-        else if (isDontKnow(utterance)) out = afterHook(lesson, "No problem, let's find out together.");
+        else if (isDontKnow(utterance)) out = afterHook(lesson, stuckLead(lesson));
         else if (looksLikeSideQuestion(utterance)) return resumeSide();
         else out = afterHook(lesson, openLead(utterance));
         break;
@@ -1738,7 +1746,7 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         if (lesson.askFirstPending) {
           if (cmd === "next") out = afterAskFirst(lesson, "Okay, let's find out.");
           else if (cmd === "repeat" || cmd === "example" || cmd === "hint") out = afterAskFirst(lesson, "Okay, here is the idea.");
-          else if (isDontKnow(utterance)) out = afterAskFirst(lesson, "No problem, let's find out together.");
+          else if (isDontKnow(utterance)) out = afterAskFirst(lesson, stuckLead(lesson));
           else if (looksLikeSideQuestion(utterance)) return resumeSide();
           else {
             // The think-first question is the step's check: a right answer now counts.
@@ -2033,7 +2041,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
       }
     }
     if (out.completed && state) {
-      void this.rag.completeTopic(session.accessToken, session.scope, state.topicIndex);
+      const total = state.plan.parts?.length ?? 0;
+      // A topic with parts jumped over is not finished yet.
+      void this.rag.completeTopic(session.accessToken, session.scope, state.topicIndex, total ? { parts: out.parts || [], finished: (out.parts || []).length === total } : {});
       // Persist weak steps for spaced revisit (Phase 5).
       if (state.weak.length) {
         (session as VoiceSession & { weakLessonGoals?: Record<string, number[]> }).weakLessonGoals = {
@@ -2042,6 +2052,9 @@ export class VoiceService implements IVoiceProvider, OnModuleInit {
         };
       }
       voiceLog("lesson_complete", { sessionId: session.id, topic: state.topicTitle, correct: state.correct, asked: state.asked });
+    }
+    if (!out.completed && state && out.parts?.length) {
+      void this.rag.completeTopic(session.accessToken, session.scope, state.topicIndex, { parts: out.parts, finished: false });
     }
     const reply = spokenAlready ? `${spokenAlready} ${out.say}` : out.say;
     const shown = state && live ? screenText(state, reply) : undefined;

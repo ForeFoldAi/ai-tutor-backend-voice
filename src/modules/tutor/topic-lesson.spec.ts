@@ -34,6 +34,12 @@ import {
   lessonContextForChat,
   notesExportSpeech,
   openLead,
+  stuckLead,
+  partAsked,
+  goToPart,
+  listStepsOutcome,
+  openingOutcome,
+  advance as advanceStep,
   activeCheck,
   resumePrompt,
   startLesson,
@@ -589,6 +595,19 @@ describe("asking for a step again (voice call 2026-12-22)", () => {
     assert.match(jumpToStep(at(1), 0).say, /^Sure, let's go back to step 1\./);
   });
 
+  it("recognises a student who is stuck, and does not call it an interesting thought", () => {
+    for (const m of ["i cant say that", "I can't say that.", "I can\u2019t answer this", "i cannot explain it", "cant say", "i cant tell", "I am not able to answer", "this is hard", "difficult for me", "its too hard sir", "I give up", "i'm stuck", "help me", "Sorry, I can't say."])
+      assert.equal(isDontKnow(m), true, m);
+    for (const m of ["I can't say, maybe 5", "it is very hard", "hard", "you can't do that with water", "I can't tell a lie", "the metal is hard", "it would tear into pieces", "plants can't make food", "We cannot say all squares are cubes"])
+      assert.equal(isDontKnow(m), false, m);
+    assert.match(afterHook(begin(), stuckLead(begin())).say, /^That's okay! You don't need to know the answer yet\. Let's understand it together\./);
+    const s = begin();
+    const withExample = (example: string, move: string) => ({ ...s, plan: { ...s.plan, steps: s.plan.steps.map((x) => ({ ...x, board: undefined, worked: undefined, clear: true, explain: "Plants make food.", example, move })) } }) as LessonState;
+    assert.match(stuckLead(withExample("A mango leaf makes sugar.", "explain")), /I'll show you one example\.$/);
+    assert.doesNotMatch(stuckLead(withExample("", "explain")), /example/);
+    assert.doesNotMatch(stuckLead(withExample("A mango leaf makes sugar.", "ask_first")), /example/);
+  });
+
   it("'I don't know' is not called wrong", () => {
     assert.equal(isDontKnow("I don't know how it will be calculated."), true);
     assert.match(afterCheck(at(0), "INCORRECT").say, /^No problem\. Let me explain/);
@@ -822,5 +841,76 @@ describe("cubes lesson on the website, 2027-01-01", () => {
     assert.match(say, /^\*\*Look at a 2 cm cube\.\*\*\n- It has two layers\./);
     assert.match(say, /\n\n\*\*Now look at a 3 cm cube\.\*\*\n- There are three layers\. 9 \+ 9 \+ 9 = 27\./);
     assert.ok(!/\*\*/.test(L.repeatStep({ ...s, style: undefined }).say));
+  });
+});
+
+describe("named parts of a topic (2027-01-02)", () => {
+  const divided = (style: "speech" | "text"): LessonState => {
+    const p = {
+      ...payload,
+      plan: {
+        ...payload.plan!,
+        hook: "Which lockers stay open?",
+        hook_setup: "There are 100 closed lockers.",
+        steps: [step(1), step(2), step(3), step(4)],
+        parts: [
+          { title: "The locker puzzle", key: "t::a", first: 0, count: 2, remember: "Open lockers have an odd count" },
+          { title: "What is a square root?", key: "t::b", first: 2, count: 2, remember: "" },
+        ],
+      },
+    } as TopicLessonPayload;
+    return startLesson(p, style)!;
+  };
+
+  it("opens with the parts, only the first one spread out, and tells the story before asking", () => {
+    const say = openingOutcome(divided("text"), null).say;
+    assert.match(say, /\*\*Part 1: The locker puzzle\*\*\n- 1\. /);
+    assert.match(say, /\*\*Part 2: What is a square root\?\*\* · 2 steps/);
+    assert.ok(say.indexOf("There are 100 closed lockers.") < say.indexOf("Which lockers stay open?"));
+    const spoken = openingOutcome(divided("speech"), null).say;
+    assert.match(spoken, /The parts are: 1\. The locker puzzle\. 2\. What is a square root\./);
+    assert.doesNotMatch(spoken, /\*|👉|✅/);
+  });
+
+  it("says when a part is done and saves it once; a missed part needs practice", () => {
+    let s: LessonState = { ...afterHook(divided("text")).state!, askFirstPending: false };
+    let out = afterCheck(s, "CORRECT", "x");
+    assert.equal(out.parts, undefined);
+    s = { ...advanceStep(out.state!, "").state!, askFirstPending: false };
+    out = afterCheck(s, "CORRECT", "x");
+    assert.match(out.say, /\*\*Part 1 is done: The locker puzzle\.\*\* Remember: Open lockers have an odd count\./);
+    assert.match(out.say, /Shall we start part 2, What is a square root, or/);
+    assert.deepEqual(out.parts, [{ key: "t::a", weak: false }]);
+    const on = advanceStep(out.state!, "Great.");
+    assert.equal(on.parts, undefined); // already saved
+    assert.match(on.say, /Part 2: \*\*What is a square root\?\*\*\n\n### Step 3 of 4/);
+    const missed = advanceStep({ ...s, weak: [s.step] }, "Okay.");
+    assert.deepEqual(missed.parts, [{ key: "t::a", weak: true }]);
+    assert.match(missed.say, /practise this part once more/);
+  });
+
+  it("goes to a part by number or name, and leaves steps and questions alone", () => {
+    const s = divided("text");
+    for (const m of ["go to part 2", "part two", "teach me what is a square root", "explain square root", "explain part 2 please"]) assert.equal(partAsked(s, m), 2, m);
+    for (const m of ["go to step 2", "what is a square root?", "start topic 2", "part 9", "I can't say that"]) assert.equal(partAsked(s, m), null, m);
+    const at = goToPart(s, 2);
+    assert.deepEqual([at.state!.step, at.state!.phase], [2, "check"]);
+    assert.match(at.say, /^Okay, let's go to part 2\./);
+    assert.equal(openingOutcome(s, null, 2).state!.step, 2);
+    // Parts jumped over are not reported as done.
+    assert.equal(afterCheck({ ...at.state!, askFirstPending: false }, "CORRECT", "x").parts, undefined);
+  });
+
+  it("lists every step of every part, and where the student is", () => {
+    const s: LessonState = { ...afterHook(divided("text")).state!, step: 2, finished: [0, 1] };
+    const say = listStepsOutcome(s).say;
+    assert.match(say, /Part 1: The locker puzzle\*\* \(done\)/);
+    assert.match(say, /- \*\*3\. .*\(you are here\)/);
+    assert.match(say, /- 4\. /);
+  });
+
+  it("a lesson without parts reads as before", () => {
+    assert.match(openingOutcome(startLesson(payload, "text")!, null).say, /Teaching steps/);
+    assert.equal(lessonCard(startLesson(payload)!).part, undefined);
   });
 });
