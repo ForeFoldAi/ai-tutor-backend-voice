@@ -9,6 +9,8 @@ export type PreparedSpeech = {
   say: string;
   pcm: Float32Array;
   sampleRate: number;
+  /** The sentence's remaining audio, still arriving. */
+  rest?: AsyncIterable<Float32Array>;
 };
 
 /**

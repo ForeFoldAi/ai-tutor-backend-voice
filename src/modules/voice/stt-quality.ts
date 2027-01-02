@@ -181,6 +181,9 @@ export function postprocessTranscript(text: string, subjectName = ""): string {
 /** One-word lines Whisper makes up on noise. */
 const STOCK_ONE_WORD = /^(?:thanks|bye|goodbye|you|so|oh|okay)\b[.!?]*$/i;
 
+/** Two- and three-word lines it makes up on noise. */
+const STOCK_PHRASE = /^(?:thank|thanks|i'?m|i am|it'?s|that'?s|bye|good ?bye|see you|you|oh|so|the|and|all right|very good|please (?:like|subscribe))\b/i;
+
 export function isLowConfidenceShort(
   text: string,
   confidence: number | undefined,
@@ -194,6 +197,8 @@ export function isLowConfidenceShort(
   const words = (text || "").trim().split(/\s+/).filter(Boolean).length;
   // One word answering the tutor ("Red.") has no context either: it decodes around -0.6 to -0.9.
   if (opts.awaitingAnswer && words === 1 && !STOCK_ONE_WORD.test(text.trim())) return confidence < minConfidence - 0.25;
+  // "Hey tutor!" came back at -0.78 and "Okay, start." at -0.79: nobody answered the child.
+  if (words >= 2 && words <= 3 && !STOCK_PHRASE.test(text.trim())) return confidence < minConfidence - 0.25;
   return words <= 3 && confidence < minConfidence;
 }
 
@@ -255,6 +260,21 @@ export function isShortQuestionEcho(user: string, assistant: string): boolean {
  * speech), keeping `padMs` so the last word isn't clipped. Shorter audio is
  * faster STT and keeps the loudness gate from averaging in 1.5 s of silence.
  */
+/** Last words that always lead on to something: nobody ends a question with "the" or "because". */
+const LEADS_ON =
+  /\b(?:and|or|but|because|the|a|an|my|your|of|to|in|at|with|from|for|by|if|when|than|between|about|is|are|was|were|um+|uh+|like|as|into|i|explain|why does|why do|how do|how does|what does|what do|tell me|can you|could you|i think)$/i;
+
+/** The transcript stops mid-sentence. Whisper puts a full stop there all the same. */
+export function soundsUnfinished(text: string): boolean {
+  const t = text.trim();
+  if (/(?:\.\.\.|…|,|[-–—])$/.test(t)) return true;
+  if (/^(?:yes|yeah|no|ok|okay)\b/i.test(t)) return false; // "Yes, it is."
+  const words = t.replace(/[\s.?!]+$/, "");
+  // "What is it about?", "Which group is it in?" are whole questions; "What is the?" is not.
+  if (/\?$/.test(t) && /\b(?:of|to|in|on|at|with|from|for|by|about|like|is|are|was|were|as|into)$/i.test(words) && words.split(/\s+/).length > 3) return false;
+  return LEADS_ON.test(words);
+}
+
 export function trimTrailingHang(pcm: Int16Array, hangMs: number, padMs = 300, sampleRate = 16000): Int16Array {
   const drop = Math.floor((sampleRate * Math.max(0, hangMs - padMs)) / 1000);
   return drop > 0 && pcm.length - drop >= sampleRate * 0.2 ? pcm.subarray(0, pcm.length - drop) : pcm;
@@ -289,7 +309,7 @@ const NUMBER_HOMOPHONES: Record<string, string> = {
   do: "2", doo: "2", due: "2", dew: "2", tu: "2", tew: "2", to: "2", too: "2", two: "2",
   for: "4", fore: "4", four: "4", foe: "4",
   ate: "8", eight: "8", ait: "8",
-  won: "1", one: "1",
+  won: "1", one: "1", wan: "1", wun: "1", vun: "1", wannu: "1", vannu: "1", onnu: "1",
   tree: "3", three: "3",
   sicks: "6", six: "6",
   nein: "9", nine: "9",

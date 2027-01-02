@@ -32,7 +32,9 @@ export class RecallService {
               "When quoting what the student asked, quote it back closely. " +
               "'First question' means the earliest real question in the numbered list, not a greeting. " +
               "Never say you cannot remember or have no record of this conversation. " +
-              "If the transcript does not contain the answer, say so plainly.",
+              "If the transcript does not contain the answer, say so plainly. " +
+              // Read out to a student, "The student asked… not in the transcript" sounded like a report.
+              "You are talking to the student: say 'you' and 'I', never 'the student', and never mention a transcript.",
           },
           {
             role: "user",

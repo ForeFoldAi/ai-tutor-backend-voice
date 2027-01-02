@@ -11,11 +11,11 @@ export type DialogueAct = "closing" | "ack" | "intro";
 
 /** End session / thanks / leave — no new quiz. */
 export const CLOSING_RE =
-  /\b(thank\s*you|thanks|thank\s*u|okay?\s*,?\s*got\s+it|i\s+understand\s+now|that'?s\s+all|i'?m\s+done|no\s+more\s+questions?|bye|goodbye|see\s+you|have\s+(?:some\s+)?work|gotta\s+go|got\s+to\s+go)\b/i;
+  /\b(thank\s*you|thanks|thank\s*u|okay?\s*,?\s*got\s+it|i\s+understand\s+now|that'?s\s+all|i'?m\s+done|no\s+more\s+questions?|bye|goodbye|(?<!\bto\s)see\s+you|have\s+(?:some\s+)?work|gotta\s+go|got\s+to\s+go)\b/i;
 
 /** Uncertainty / confusion — never grade as a wrong quiz answer. */
 export const CONFUSION_RE =
-  /\b(confused|don'?t\s+understand|not\s+clear|what\s+do\s+you\s+mean|huh|no\s+idea|no\s+clue|(?:don'?t|dont)\s+know|not\s+sure|i\s+don'?t\s+get|still\s+confused|too\s+hard|lost|didn'?t\s+get)\b/i;
+  /\b(confused|don'?t\s+understand|not\s+clear|what\s+do\s+you\s+mean|huh|no\s+idea|no\s+clue|(?:don'?t|dont)\s+know|not\s+sure|i\s+don'?t\s+get|still\s+confused|too\s+hard|lost|didn'?t\s+get)\b|\bi\s+(?:can'?t|cannot|can\s+not)\s+(?:say|answer|guess|explain)(?:\s+(?:it|that|this))?\s*(?=[.!,]|$)/i;
 
 export const AFFIRM_RE =
   /^(yes|yeah|yep|yup|ok|okay|sure|right|correct|exactly|got\s+it|i\s+understand|understood|makes\s+sense)[.!?]*$/i;

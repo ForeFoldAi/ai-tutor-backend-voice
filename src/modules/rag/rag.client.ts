@@ -2,7 +2,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { config } from "../../config";
 import { SentenceStream } from "../../audio/sentences";
 import { ChatTurn, NestFollowupIntent, RagRelatedImage, RagVoiceMeta, SessionScope } from "../tutor/interfaces";
-import type { TopicLessonPayload } from "../tutor/topic-lesson";
+import type { TeachAgain, TopicLessonPayload } from "../tutor/topic-lesson";
 
 export type RagResult = {
   answer: string;
@@ -18,6 +18,14 @@ export type RagResult = {
   /** Prose without fences, paired with the latest panel event. */
   panelCleanAnswer?: string;
 };
+
+/** say: small talk, answered here. wait: not finished. look: the full tutor answers. */
+/** say / wait: speak `say`. look: the textbook tutor answers, then `resume` is asked. off: no cards here. */
+export type CardTurn = {
+  kind: "say" | "wait" | "look" | "off"; say: string; resume: string; move: string;
+  show: Record<string, unknown> | null; state: Record<string, unknown> | null;
+};
+export type FrontTurn = { kind: "say" | "wait" | "look"; say: string };
 
 export type RagAskOptions = {
   token: string;
@@ -58,9 +66,9 @@ export type AssistantAskOptions = {
   imageIds?: string[];
 };
 
-/** FastAPI rejected the bearer token (expired / wrong secret). */
+/** FastAPI refused: 401 the login ran out, 403 the chapter is not one of this student's. */
 export class RagAuthError extends Error {
-  constructor() {
+  constructor(readonly status = 401) {
     super("rag auth");
     this.name = "RagAuthError";
   }
@@ -113,6 +121,7 @@ type NdjsonEvent = {
   affect_primary?: string;
   affect_trajectory?: string[];
   quiz_expected?: string;
+  timing?: Record<string, number>;
 };
 
 function asPanelObject(raw: unknown): Record<string, unknown> | undefined {
@@ -153,6 +162,70 @@ export function mergeImages(prev: RagRelatedImage[], batch: RagRelatedImage[]): 
 @Injectable()
 export class RagClient {
   private readonly log = new Logger(RagClient.name);
+
+  /** The front tutor's decision; every failure is "look", so the full tutor answers. */
+  async front(opts: { token: string; query: string; scope: SessionScope; history: ChatTurn[]; signal?: AbortSignal }): Promise<FrontTurn> {
+    const timeout = AbortSignal.timeout(config.frontTimeoutMs);
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/voice-front`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(config.voiceInternalToken ? { "X-Voice-Token": config.voiceInternalToken } : { Authorization: `Bearer ${opts.token}` }),
+        },
+        body: JSON.stringify({
+          query: opts.query,
+          history: opts.history.slice(-4).map(({ role, content }) => ({ role, content })),
+          class_level: opts.scope.classLevel,
+          subject: opts.scope.subject,
+          chapter: opts.scope.chapter || opts.scope.chapterNames[0] || "",
+        }),
+        signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error(`http ${res.status}`);
+      }
+      const out = (await res.json()) as FrontTurn;
+      if (out.kind === "wait" || (out.kind === "say" && out.say)) return out;
+    } catch (err) {
+      if (!opts.signal?.aborted) this.log.warn(`front tutor: ${err}`);
+    }
+    return { kind: "look", say: "" };
+  }
+
+  /** One turn of the card tutor; on a failure the textbook tutor answers and the child keeps their place. */
+  async cards(opts: {
+    token: string; query: string; scope: SessionScope; history: ChatTurn[]; state?: Record<string, unknown>; signal?: AbortSignal;
+  }): Promise<CardTurn> {
+    const timeout = AbortSignal.timeout(config.cardTimeoutMs);
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/card-tutor`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(config.voiceInternalToken ? { "X-Voice-Token": config.voiceInternalToken } : { Authorization: `Bearer ${opts.token}` }),
+        },
+        body: JSON.stringify({
+          query: opts.query,
+          history: opts.history.slice(-6).map(({ role, content }) => ({ role, content })),
+          class_level: opts.scope.classLevel,
+          subject: opts.scope.subject,
+          chapter: opts.scope.chapter || opts.scope.chapterNames[0] || "",
+          state: opts.state ?? null,
+        }),
+        signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+      });
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error(`http ${res.status}`);
+      }
+      return (await res.json()) as CardTurn;
+    } catch (err) {
+      if (!opts.signal?.aborted) this.log.warn(`card tutor: ${err}`);
+    }
+    return { kind: opts.state ? "look" : "off", say: "", resume: "", move: "", show: null, state: opts.state ?? null };
+  }
 
   /** Buffered call — unchanged behavior for callers that cannot stream. */
   async ask(opts: RagAskOptions): Promise<RagResult> {
@@ -230,6 +303,11 @@ export class RagClient {
           for (const chunk of sentences.push(ev.content)) handlers.onSentence(chunk);
         }
       }
+      // The words are complete; pictures and labs still follow. Say the last sentence now.
+      if (ev.type === "text_end" && handlers.onSentence) {
+        const rest = sentences.flush();
+        if (rest) handlers.onSentence(rest);
+      }
       if (ev.type === "clean_answer" && ev.content) {
         applyCleanAnswer(ev.content);
       }
@@ -273,6 +351,7 @@ export class RagClient {
           affect_primary: ev.affect_primary,
           affect_trajectory: ev.affect_trajectory,
           quiz_expected: ev.quiz_expected,
+          timing: ev.timing,
         };
       }
     };
@@ -330,7 +409,7 @@ export class RagClient {
       });
       if (!res.ok) {
         this.log.warn(`${label} http ${res.status}`);
-        if (res.status === 401 || res.status === 403) throw new RagAuthError();
+        if (res.status === 401 || res.status === 403) throw new RagAuthError(res.status);
         throw new Error(`${label} failed`);
       }
       bump();
@@ -448,13 +527,67 @@ export class RagClient {
     }
   }
 
+  /**
+   * Mark a lesson answer with the backend's checker, the same one text chat uses (POST
+   * /auth/topic-lesson/grade). Null when it cannot be reached.
+   */
+  async gradeLesson(
+    token: string,
+    body: { question: string; answer: string; expected?: string; lesson?: string; points?: string[] },
+    signal?: AbortSignal,
+  ): Promise<{ grade?: string; why?: string; covered?: number[]; not_answer?: boolean } | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson/grade`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([AbortSignal.timeout(8000), ...(signal ? [signal] : [])]),
+      });
+      if (!res.ok) {
+        this.log.warn(`topic-lesson grade http ${res.status}`);
+        return null;
+      }
+      return (await res.json()) as { grade?: string; why?: string; covered?: number[]; not_answer?: boolean };
+    } catch (err) {
+      if (!signal?.aborted) this.log.warn(`topic-lesson grade ${err}`);
+      return null;
+    }
+  }
+
+  /**
+   * After two wrong answers: the idea taught another way with a new question (POST
+   * /auth/topic-lesson/again). Null when there is none in time: the lesson then gives the answer.
+   */
+  async teachAgain(
+    token: string,
+    scope: SessionScope,
+    body: { question: string; expected: string; answer: string; lesson: string },
+    signal?: AbortSignal,
+  ): Promise<TeachAgain | null> {
+    try {
+      const res = await fetch(`${config.tutorApiUrl}/auth/topic-lesson/again`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...body, class_level: scope.classLevel }),
+        // The student is waiting in silence: a few seconds at most.
+        signal: AbortSignal.any([AbortSignal.timeout(6000), ...(signal ? [signal] : [])]),
+      });
+      if (!res.ok) return null;
+      const r = (await res.json()) as Partial<TeachAgain>;
+      return r.explain && r.question && r.answer ? { explain: r.explain, question: r.question, answer: r.answer } : null;
+    } catch (err) {
+      if (!signal?.aborted) this.log.warn(`topic-lesson again ${err}`);
+      return null;
+    }
+  }
+
   /** Count a topic as covered after its whole lesson (POST /auth/topic-lesson/complete). */
-  async completeTopic(token: string, scope: SessionScope, topicIndex: number): Promise<void> {
+  async completeTopic(token: string, scope: SessionScope, topicIndex: number, done: { parts?: { key: string; weak: boolean }[]; finished?: boolean } = {}): Promise<void> {
     try {
       await fetch(`${config.tutorApiUrl}/auth/topic-lesson/complete`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ ...this.scopeBody(scope), topic_index: topicIndex }),
+        body: JSON.stringify({ ...this.scopeBody(scope), topic_index: topicIndex, ...done }),
         signal: AbortSignal.timeout(15000),
       });
     } catch (err) {

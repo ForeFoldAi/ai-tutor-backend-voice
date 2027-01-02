@@ -14,7 +14,7 @@ import { fixArithmeticClaims } from "./arithmetic-check";
  * to hide their synthesis time.
  */
 
-export const FIRST_CHUNK_MIN_CHARS = 40;
+export const FIRST_CHUNK_MIN_CHARS = 15;
 /** No sentence end yet: the first chunk may stop at a comma/semicolon/colon/dash past this. */
 export const FIRST_CLAUSE_MIN_CHARS = 60;
 export const CHUNK_MIN_CHARS = 80;

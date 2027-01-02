@@ -1,5 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
-import { ITTSProvider } from "../interfaces/voice-provider";
+import { ITTSProvider, SpokenAudio } from "../interfaces/voice-provider";
 import { EdgeTtsProvider } from "./edge.tts";
 
 /**
@@ -14,18 +14,23 @@ export class TtsProvider implements ITTSProvider {
 
   constructor(private readonly edge: EdgeTtsProvider) {}
 
+  warm(accessToken = "", scope?: Parameters<EdgeTtsProvider["warm"]>[1]): Promise<void> {
+    return this.edge.warm(accessToken, scope);
+  }
+
   async synthesize(
     text: string,
     accessToken = "",
     rateOffset = 0,
-  ): Promise<{ pcm: Float32Array; sampleRate: number }> {
+    stream = false,
+  ): Promise<SpokenAudio> {
     try {
-      return await this.edge.synthesize(text, accessToken, rateOffset);
+      return await this.edge.synthesize(text, accessToken, rateOffset, stream);
     } catch (err) {
       if (/http 40[13]/.test(String(err))) throw err;
       this.log.warn(`edge tts failed, retrying once: ${err}`);
       await new Promise((r) => setTimeout(r, 300));
-      return this.edge.synthesize(text, accessToken, rateOffset);
+      return this.edge.synthesize(text, accessToken, rateOffset, stream);
     }
   }
 }

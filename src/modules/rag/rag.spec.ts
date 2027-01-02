@@ -54,6 +54,17 @@ describe("RAG collection filter", () => {
 describe("RagClient askStream", () => {
   const originalFetch = global.fetch;
 
+  it("says the last sentence when the words end, before the pictures arrive", async () => {
+    const order: string[] = [];
+    global.fetch = async () =>
+      ndjsonResponse([
+        { type: "token", content: "It is twelve." }, { type: "text_end" },
+        { type: "related_images", images: [{ url: "/a.png" }] }, { type: "done" },
+      ]);
+    await new RagClient().askStream(ASK_OPTS, { onSentence: (s) => order.push(s), onRelatedImages: () => order.push("picture") });
+    assert.deepEqual(order, ["It is twelve.", "picture"]);
+  });
+
   afterEach(() => {
     global.fetch = originalFetch;
   });

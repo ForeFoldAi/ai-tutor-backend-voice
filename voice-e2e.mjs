@@ -23,7 +23,7 @@ const pack = (samples) => {
   return buf;
 };
 
-const ws = new WebSocket(`ws://127.0.0.1:8080/rtc/voice?token=${encodeURIComponent(token)}`);
+const ws = new WebSocket(`ws://127.0.0.1:8080/rtc/voice`);
 ws.binaryType = "nodebuffer";
 
 async function speak(sid) {

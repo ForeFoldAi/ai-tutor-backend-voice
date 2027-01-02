@@ -3,11 +3,11 @@ import { Logger } from "@nestjs/common";
 import {
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   WebSocketGateway,
 } from "@nestjs/websockets";
-import type { IncomingMessage } from "http";
-import type { WebSocket } from "ws";
-import { tokenAcceptedByApi, verifyAccessToken } from "../../common/jwt";
+import type { Server, WebSocket } from "ws";
+import { type AccessUser, tokenAcceptedByApi, verifyAccessToken } from "../../common/jwt";
 import { MSG } from "../../common/messages";
 import { iceServers } from "../../config";
 import {
@@ -16,10 +16,23 @@ import {
 } from "../conversation/conversation-memory.service";
 import type { ChatTurn } from "../tutor/interfaces";
 import { normalizeReplyMode } from "../tutor/reply-mode";
+import { Allowance } from "./allowance";
 import { VoiceService } from "./voice.service";
 import { WebrtcService } from "./webrtc.service";
 
-type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string };
+type Client = WebSocket & { sessionId?: string; studentId?: string; greetText?: string; quiet?: boolean; words?: Allowance; audio?: Allowance };
+
+const HEARTBEAT_MS = 30_000;
+/** A socket proves who it is in its first message; one that never does is closed. */
+const SIGN_IN_MS = 10_000;
+/** A mic frame is ~8 KB; the largest message is the chat history sent at the start. */
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+/** Each typed question costs an AI call: 8 at once, then one every 3 seconds. */
+const TEXT_ALLOWANCE = [8, 1 / 3] as const;
+/** Live speech is 32 KB a second. Twice that, plus a minute saved up on a stalled network. */
+const AUDIO_ALLOWANCE = [2 * 1024 * 1024, 64 * 1024] as const;
+/** A student's open calls. More than one is normal for a moment, while a lost call reconnects. */
+const MAX_CALLS = 4;
 
 function normalizeAgentMode(raw: unknown): AssistantAgentMode | undefined {
   const m = String(raw || "")
@@ -44,9 +57,10 @@ function parseConversationHistory(raw: unknown): ChatTurn[] {
   return out.slice(-14);
 }
 
-@WebSocketGateway({ path: "/rtc/voice" })
-export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
+@WebSocketGateway({ path: "/rtc/voice", maxPayload: MAX_MESSAGE_BYTES })
+export class VoiceGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
   private readonly log = new Logger(VoiceGateway.name);
+  private server?: Server;
 
   constructor(
     private readonly voice: VoiceService,
@@ -54,7 +68,24 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly memory: ConversationMemoryService,
   ) {}
 
-  handleConnection(client: Client, req: IncomingMessage): void {
+  /** A phone that loses signal never closes its socket: end calls that miss a whole heartbeat. */
+  afterInit(server: Server): void {
+    this.server = server;
+    setInterval(() => {
+      for (const c of server.clients as Set<Client>) {
+        if (c.quiet) c.terminate();
+        else {
+          c.quiet = true;
+          c.ping();
+        }
+      }
+    }, HEARTBEAT_MS).unref();
+  }
+
+  handleConnection(client: Client): void {
+    client.on("pong", () => {
+      client.quiet = false;
+    });
     client.on("message", (raw, isBinary) => {
       if (isBinary) {
         // Trust the ws isBinary flag — text JSON also arrives as Buffer.
@@ -69,23 +100,51 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
                   (raw as ArrayBufferView).byteLength,
                 )
               : null;
-        if (client.sessionId && buf && buf.length > 0) this.voice.onPcm(client.sessionId, buf);
+        if (!client.sessionId || !buf || buf.length === 0) return;
+        client.audio ??= new Allowance(...AUDIO_ALLOWANCE);
+        if (client.audio.take(buf.length)) this.voice.onPcm(client.sessionId, buf);
+        else {
+          this.log.warn(`audio flood student=${client.studentId}`);
+          client.close();
+        }
         return;
       }
       void this.onMessage(client, Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw));
     });
+    // The login token comes in session_start / session_resume, never in the address: addresses
+    // are written to proxy and server logs. Nothing else works until then (no client.sessionId).
+    const timer = setTimeout(() => {
+      if (!client.studentId) client.close();
+    }, SIGN_IN_MS);
+    client.on("close", () => clearTimeout(timer));
+    this.send(client, "session_started");
+  }
+
+  /** The signed-in student, or null after telling the client why not. */
+  private async signIn(client: Client, token: string): Promise<AccessUser | null> {
+    let user: AccessUser;
     try {
-      const host = req.headers.host || "localhost";
-      const url = new URL(req.url || "/", `http://${host}`);
-      const token = url.searchParams.get("token") || "";
-      const user = verifyAccessToken(token);
-      client.studentId = user.studentId;
-      this.log.log(`ws connected student=${user.studentId}`);
-      this.send(client, "session_started", { iceServers: iceServers() });
+      user = verifyAccessToken(token);
     } catch {
       this.send(client, "voice_error", { message: "Please sign in again." });
       client.close();
+      return null;
     }
+    // Signed in on another device since: the client's token_expired handler refreshes, the refresh
+    // is refused, and the student is signed out with the reason. No session is created here.
+    if (!(await tokenAcceptedByApi(token))) {
+      this.send(client, "token_expired", { message: MSG.authExpired });
+      return null;
+    }
+    let open = 0;
+    for (const c of (this.server?.clients ?? []) as Iterable<Client>) if (c !== client && c.studentId === user.studentId) open += 1;
+    if (open >= MAX_CALLS) {
+      this.send(client, "voice_error", { message: "You have too many voice calls open. Close the other tabs and try again." });
+      client.close();
+      return null;
+    }
+    client.studentId = user.studentId;
+    return user;
   }
 
   handleDisconnect(client: Client): void {
@@ -106,7 +165,6 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
           this.send(client, "voice_error", { message: "Voice server is restarting. Try again in a moment." });
           return;
         }
-        this.log.log(`session_start student=${client.studentId || "?"}`);
         await this.startCall(client, msg);
         return;
       }
@@ -157,6 +215,14 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return;
       }
       if (type === "text") {
+        client.words ??= new Allowance(...TEXT_ALLOWANCE);
+        if (!client.words.take(1)) {
+          this.send(client, "voice_error", {
+            message: "You're sending questions very quickly. Please wait a few seconds and try again.",
+            recoverable: true,
+          });
+          return;
+        }
         const rawIds = msg.image_ids ?? msg.imageIds;
         const imageIds = Array.isArray(rawIds)
           ? rawIds.map((x) => String(x || "").trim()).filter(Boolean)
@@ -198,13 +264,8 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   private async startCall(client: Client, msg: Record<string, unknown>): Promise<void> {
     const token = String(msg.token || "");
-    const user = verifyAccessToken(token);
-    // Signed in on another device since: the client's token_expired handler refreshes, the refresh
-    // is refused, and the student is signed out with the reason. No session is created here.
-    if (!(await tokenAcceptedByApi(token))) {
-      this.send(client, "token_expired", { message: MSG.authExpired });
-      return;
-    }
+    const user = await this.signIn(client, token);
+    if (!user) return;
     const agentMode = normalizeAgentMode(msg.agentMode ?? msg.agent_mode);
     const history = parseConversationHistory(msg.conversationHistory ?? msg.conversation_history);
     const session = await this.voice.create({
@@ -262,11 +323,8 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   private async resumeCall(client: Client, msg: Record<string, unknown>): Promise<void> {
     const token = String(msg.token || "");
-    const user = verifyAccessToken(token);
-    if (!(await tokenAcceptedByApi(token))) {
-      this.send(client, "token_expired", { message: MSG.authExpired });
-      return;
-    }
+    const user = await this.signIn(client, token);
+    if (!user) return;
     const sessionId = String(msg.sessionId || "");
     if (!sessionId) {
       this.send(client, "voice_error", { message: "Missing session id." });
@@ -274,12 +332,12 @@ export class VoiceGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
     const session = await this.memory.get(sessionId);
     if (!session || session.studentId !== user.studentId) {
-      this.send(client, "voice_error", { message: "Session expired. Start a new voice session." });
+      this.send(client, "voice_error", { message: "Session expired. Start a new voice session.", code: "session_gone" });
       return;
     }
     const updated = await this.voice.updateAccessToken(sessionId, token, user.studentId);
     if (!updated) {
-      this.send(client, "voice_error", { message: "Session expired. Start a new voice session." });
+      this.send(client, "voice_error", { message: "Session expired. Start a new voice session.", code: "session_gone" });
       return;
     }
     client.sessionId = sessionId;

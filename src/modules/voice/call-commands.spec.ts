@@ -27,6 +27,12 @@ describe("stop commands (live voice test 2026-12-21)", () => {
       assert.equal(callCommand(t)?.kind, "stop", t);
     }
   });
+  it("lets a child take a break", () => {
+    for (const t of ["Wait, I want to drink water.", "Teacher, can I go to the toilet?", "I need a break", "May I drink some water?"]) {
+      assert.match(callCommand(t)?.kind === "stop" ? (callCommand(t) as { line: string }).line : "", /take your time/, t);
+    }
+    for (const t of ["Why do I need to drink water?", "I want to know about water", "Do fish drink water?"]) assert.equal(callCommand(t), null, t);
+  });
   it("leaves questions that start or end with those words alone", () => {
     for (const t of ["Wait, what is focal length?", "What makes a bus stop?", "Hold on, what is a cube number?", "stop the car at a red light"]) {
       assert.equal(callCommand(t), null, t);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { AnswerEvaluatorService } from "./answer-evaluator.service";
+import * as L from "./topic-lesson";
+import { AnswerEvaluatorService, gradeNumeric } from "./answer-evaluator.service";
 import { describe, it } from "node:test";
 import {
   advance,
@@ -14,6 +15,7 @@ import {
   factPoint,
   finish,
   hookAgain,
+  isBack,
   isDontKnow,
   isTopicRequest,
   jumpToStep,
@@ -22,6 +24,7 @@ import {
   lessonCommand,
   lessonIntro,
   looksLikeSideQuestion,
+  screenText,
   endsWithQuestion,
   dropClosingQuestion,
   splitClosingQuestion,
@@ -31,9 +34,17 @@ import {
   lessonContextForChat,
   notesExportSpeech,
   openLead,
+  stuckLead,
+  partAsked,
+  goToPart,
+  listStepsOutcome,
+  openingOutcome,
+  advance as advanceStep,
   activeCheck,
   resumePrompt,
   startLesson,
+  classReady,
+  markWeak,
   stepFigures,
   stepSpeech,
   testAnswers,
@@ -117,9 +128,18 @@ describe("lesson commands", () => {
     assert.equal(isDontKnow("I don't know"), true);
     assert.equal(isDontKnow("um, not sure"), true);
     assert.equal(isDontKnow("Iron ore"), false);
+    assert.equal(isDontKnow("It is too hard. I can't do it."), true);
+    for (const t of ["I came back. Continue.", "I'm back", "Teacher, I am back now"]) assert.equal(isBack(t), true, t);
+    for (const t of ["Go back", "I came back to my answer, it is 9"]) assert.equal(isBack(t), false, t);
     assert.equal(looksLikeSideQuestion("What does BPO mean?"), true);
     assert.equal(looksLikeSideQuestion("what do you mean by megacity"), true);
-    assert.equal(looksLikeSideQuestion("Because it was near the coast"), false);
+    for (const ask of [
+      "Still I don't understand. Could you please explain in simple words what is cm and where it used and why you are mentioning cm in the topic of n cubic.",
+      "I don't understand what is cm", "Please tell me what is a layer", "explain what is a unit cube",
+    ])
+      assert.equal(looksLikeSideQuestion(ask), true, ask);
+    for (const reply of ["Because it was near the coast", "I don't get water there so the plants die", "I can explain it, 4 layers of 16", "still closed"])
+      assert.equal(looksLikeSideQuestion(reply), false, reply);
     assert.equal(looksLikeSideQuestion("Is it 1875?"), false);
     assert.equal(looksLikeSideQuestion("Is Gurugram in Haryana?"), true);
   });
@@ -187,27 +207,30 @@ describe("lesson flow", () => {
     assert.equal(last.state!.correct, 2);
   });
 
-  it("asks the three shortest test questions, then finishes with summary and next topic", () => {
+  it("asks up to five class questions, shortest first, then finishes with summary and next topic", () => {
     let s: LessonState = { ...begin(), phase: "explain_back", step: 1 };
     const eb = afterExplainBack(s, ["P2"], 1);
     assert.match(eb.say, /1 of the 2 main ideas\. You also need: P2.*Question 1, for 1 mark: Define urbanisation\./);
     s = eb.state!;
     assert.deepEqual(
       examQuestions(s).map((q) => q.marks),
-      [1, 3, 3],
+      [1, 3, 3, 5],
     );
     s = afterExam(s, [], 1).state!;
     assert.equal(s.exam, 1);
     s = afterExam(s, ["y", "z"], 1).state!;
+    s = afterExam(s, [], 1).state!;
     const end = afterExam(s, [], 1);
     assert.equal(end.completed, true);
+    // 3 of 4 is under four in five: one idea to practise, named.
+    assert.match(end.say, /You answered 3 of 4 class questions well\. Practise this idea before class: /);
     assert.equal(end.state!.phase, "done");
     assert.match(end.say, /Here is the whole topic in short: S1\. S2\./);
     assert.match(end.say, /Say "next topic" when ready/);
   });
 
   it("revises weak parts in the final summary", () => {
-    const s: LessonState = { ...begin(), phase: "exam", exam: 2, weak: [1] };
+    const s: LessonState = { ...begin(), phase: "exam", exam: 3, weak: [1] };
     const end = afterExam(s, [], 1);
     assert.match(end.say, /what was tricky: Key point 2/);
   });
@@ -271,9 +294,9 @@ describe("written lesson (text chat)", () => {
     assert.match(out.say, /\*\*Your turn:\*\* Question 1\?$/);
   });
   it("lists missed exam points and ends with a summary", () => {
-    const s: LessonState = { ...text(), phase: "exam", exam: 2 };
+    const s: LessonState = { ...text(), phase: "exam", exam: 3 };
     const end = afterExam(s, ["x", "z"], 1);
-    assert.match(end.say, /also write: \n- x\n- z/);
+    assert.match(end.say, /complete, add: \n- x\n- z/);
     assert.match(end.say, /### Topic summary\n- S1\.\n- S2\./);
     assert.match(end.say, /Type \*\*next topic\*\*/);
   });
@@ -288,10 +311,10 @@ describe("test practice feedback", () => {
 
   it("says a wrong test answer is wrong and gives one more try", () => {
     const first = afterExam(atExam(), ["shift to cities"], 0);
-    assert.match(first.say, /^Not quite, that's not the answer\. .*Try once more: Define urbanisation\./);
+    assert.match(first.say, /^Not quite\. That's not the answer\. .*Try once more: Define urbanisation\./);
     assert.equal(first.state!.exam, 0);
     const second = afterExam(first.state!, ["shift to cities"], 0);
-    assert.match(second.say, /^That's still not it\. In the exam, write these points: shift to cities\. Question 2, for 3 marks:/);
+    assert.match(second.say, /^That's still not it\. A full answer says: shift to cities\. Question 2, for 3 marks:/);
     assert.equal(second.state!.exam, 1);
     assert.equal(second.state!.asked, 1);
     assert.equal(second.state!.correct, 0);
@@ -299,7 +322,7 @@ describe("test practice feedback", () => {
 
   it("gives the answer at once on a skip, and scores half marks or more as right", () => {
     const skipped = afterExam(atExam(), ["shift to cities"], 0, { reveal: true });
-    assert.match(skipped.say, /^Okay\. In the exam, write these points: shift to cities\./);
+    assert.match(skipped.say, /^Okay\. A full answer says: shift to cities\./);
     const s = afterExam(skipped.state!, ["z"], 2).state!;
     assert.equal(s.asked, 2);
     assert.equal(s.correct, 1);
@@ -307,7 +330,7 @@ describe("test practice feedback", () => {
 
   it("speaks each point as its own sentence", () => {
     const out = afterExam({ ...atExam(), exam: 1 }, ["x", "y."], 0, { reveal: true });
-    assert.match(out.say, /write these points: x\. y\. Question 3/);
+    assert.match(out.say, /A full answer says: x\. y\. Question 3/);
   });
 });
 
@@ -572,6 +595,19 @@ describe("asking for a step again (voice call 2026-12-22)", () => {
     assert.match(jumpToStep(at(1), 0).say, /^Sure, let's go back to step 1\./);
   });
 
+  it("recognises a student who is stuck, and does not call it an interesting thought", () => {
+    for (const m of ["i cant say that", "I can't say that.", "I can\u2019t answer this", "i cannot explain it", "cant say", "i cant tell", "I am not able to answer", "this is hard", "difficult for me", "its too hard sir", "I give up", "i'm stuck", "help me", "Sorry, I can't say."])
+      assert.equal(isDontKnow(m), true, m);
+    for (const m of ["I can't say, maybe 5", "it is very hard", "hard", "you can't do that with water", "I can't tell a lie", "the metal is hard", "it would tear into pieces", "plants can't make food", "We cannot say all squares are cubes"])
+      assert.equal(isDontKnow(m), false, m);
+    assert.match(afterHook(begin(), stuckLead(begin())).say, /^That's okay! You don't need to know the answer yet\. Let's understand it together\./);
+    const s = begin();
+    const withExample = (example: string, move: string) => ({ ...s, plan: { ...s.plan, steps: s.plan.steps.map((x) => ({ ...x, board: undefined, worked: undefined, clear: true, explain: "Plants make food.", example, move })) } }) as LessonState;
+    assert.match(stuckLead(withExample("A mango leaf makes sugar.", "explain")), /I'll show you one example\.$/);
+    assert.doesNotMatch(stuckLead(withExample("", "explain")), /example/);
+    assert.doesNotMatch(stuckLead(withExample("A mango leaf makes sugar.", "ask_first")), /example/);
+  });
+
   it("'I don't know' is not called wrong", () => {
     assert.equal(isDontKnow("I don't know how it will be calculated."), true);
     assert.match(afterCheck(at(0), "INCORRECT").say, /^No problem\. Let me explain/);
@@ -673,5 +709,208 @@ describe("one question per turn after a side question (Harvest Hymn, 2026-12-21)
     const out = askAgain(s);
     assert.equal(out.state, s);
     assert.match(out.say, /^Okay, here is the question: Question 1\?$/);
+  });
+});
+
+describe("clear steps and unchecked answers", () => {
+  const base = payload.plan.steps[0];
+  const step = { ...base, clear: true, move: "socratic" as const, explain: "Every locker starts closed.", example: "Follow locker 4. Person 2 closes it.",
+    key_terms: [{ term: "toggle", meaning: "change open to closed" }], check: { ...base.check, question: "Is locker 4 open, and why?", answer: "Closed, because Person 2 closed it." } };
+  const s = { ...startLesson({ ...payload, plan: { ...payload.plan, steps: [step] } })!, phase: "check" as const };
+
+  it("says the new word, the idea, one case, then the question", () => {
+    assert.match(
+      stepSpeech(s),
+      /a new word: toggle\. It means change open to closed\..*Every locker starts closed\..*Let's follow one example\. Follow locker 4\..*Now your turn\. Is locker 4 open, and why\?$/,
+    );
+  });
+
+  it("does not pass a sentence because it shares a number", () => {
+    const q = "What does Person 2 do to the lockers?";
+    assert.equal(gradeNumeric("Toggles every 2nd locker.", "Person 2 opens all lockers.", q), null);
+    assert.equal(gradeNumeric("The answer is 49.", "49", "What is 7 squared?"), "CORRECT");
+    assert.equal(gradeNumeric("49", "48", "What is 7 squared?"), "INCORRECT");
+  });
+
+  it("never praises an answer it could not check", async () => {
+    const out = afterCheck(s, "UNCERTAIN", "Person 2 opens all lockers");
+    assert.match(out.say, /^Let's check it together\. The answer is: Closed, because Person 2 closed it\./);
+    assert.equal(out.state!.correct, s.correct);
+    const down = new AnswerEvaluatorService({ complete: async () => { throw new Error("429"); } } as never);
+    assert.equal(await down.grade("Toggles every 2nd locker.", "toggles every 2nd person", "What does Person 2 do?", { spokenCheck: true }), "UNCERTAIN");
+    const clash = new AnswerEvaluatorService({ complete: async () => '{"says":"opens all","conflict":true,"grade":"CORRECT"}' } as never);
+    assert.equal(await clash.grade("Toggles every 2nd locker.", "Person 2 opens all lockers", "What does Person 2 do?", { spokenCheck: true }), "INCORRECT");
+  });
+});
+
+describe("understood, not only finished", () => {
+  const again = { explain: "Take a smaller town first.", question: "New question?", answer: "New answer" };
+
+  it("says what was wrong, then teaches another way and asks a new question", () => {
+    const s = afterHook(begin()).state!;
+    const one = afterCheck(s, "INCORRECT", "tall buildings", { why: "You named what a city looks like, not why it grows." });
+    assert.match(one.say, /^Not quite\. You named what a city looks like, not why it grows\. Let me explain it another way\./);
+    const two = afterCheck(one.state!, "INCORRECT", "buildings", { why: "", again });
+    assert.match(two.say, /Let's try a smaller example together\. Take a smaller town first\. Now this one: New question\?/);
+    assert.equal(two.state!.phase, "check");
+    assert.deepEqual(activeCheck(two.state!), again);
+    // Right on the third try: moves on, and the first question still comes back at the end.
+    const three = afterCheck(two.state!, "CORRECT", "New answer");
+    assert.equal(three.state!.phase, "ready");
+    assert.deepEqual(three.state!.weak, [0]);
+    // Wrong again: the answer to the question that was open, never a fourth try.
+    const stuck = afterCheck(two.state!, "INCORRECT", "no idea", { again });
+    assert.match(stuck.say, /The answer is: New answer\..*come back to this at the end/);
+    assert.equal(stuck.state!.phase, "ready");
+    // The next step starts with its own question.
+    assert.equal(activeCheck(advance(three.state!, "").state!).question, "Question 2?");
+  });
+
+  it("asks a weak step again in class practice; a right answer clears it", () => {
+    const s: LessonState = { ...begin(), phase: "explain_back", step: 1, weak: [0] };
+    const start = afterExplainBack(s, [], 2);
+    assert.match(start.say, /First, the ideas that were tricky.*Question 1, for 1 mark: Question 1\?/);
+    let now = afterExam(start.state!, [], 1).state!;
+    assert.deepEqual(now.weak, []);
+    // The list does not move when a weak step is cleared.
+    assert.equal(examQuestions(now)[1].question, "Define urbanisation.");
+    assert.equal(examQuestions(now).length, 5);
+    for (let i = 0; i < 3; i++) now = afterExam(now, [], 1).state!;
+    const end = afterExam(now, [], 1);
+    assert.match(end.say, /You answered 5 of 5 class questions well\. You are class-ready/);
+    assert.equal(classReady(end.state!)!.ready, true);
+  });
+
+  it("is never class-ready with a weak or skipped step left", () => {
+    let now = afterExplainBack({ ...markWeak(begin()), phase: "explain_back", step: 1 }, [], 2).state!;
+    now = afterExam(now, ["Answer 1"], 0, { reveal: true }).state!;
+    for (let i = 0; i < 4; i++) now = afterExam(now, [], 1).state!;
+    // An answer nobody could mark counts neither way.
+    assert.equal(afterExam({ ...now, exam: 0 }, ["x"], 0, { reveal: true, unchecked: true }).state!.practice!.asked, 5);
+    const r = classReady(now)!;
+    assert.deepEqual([r.ready, r.asked, r.right, r.practise], [false, 5, 4, ["Part title 1"]]);
+  });
+});
+
+describe("screen board", () => {
+  const board = "We count blocks.\n\n**Side 2 cm**\n1. One layer: 2 × 2 = 4\n\n**Rule:** side × side × side";
+  const withBoard = { ...payload, plan: { ...payload.plan, steps: [{ ...payload.plan.steps[0], clear: true, board }, payload.plan.steps[1]] } } as TopicLessonPayload;
+  it("is shown while the plain words are spoken, and is the text chat's own step", () => {
+    const out = afterHook(startLesson(withBoard)!, "Okay, let's start.");
+    assert.ok(!out.say.includes("2 × 2"), "speech keeps its own words");
+    const shown = screenText(out.state!, out.say)!;
+    assert.ok(shown.startsWith("Okay, let's start.") && shown.includes(board) && shown.includes("**Your turn:** Question 1?"), shown);
+    assert.ok(!shown.includes("Explanation number 1"), shown);
+    const text = afterHook(startLesson(withBoard, "text")!, "");
+    assert.ok(text.say.includes(board));
+    assert.equal(screenText(out.state!, "Not quite. Try again."), undefined);
+    assert.equal(screenText(afterHook(startLesson(payload)!, "").state!, "x"), undefined);
+  });
+});
+
+describe("cubes lesson on the website, 2027-01-01", () => {
+  const step = {
+    title: "Building Cubes", pages: [10], move: "explain", figures: [], connect: "", example: "",
+    explain: "To make a 2 cm cube, you need two layers. So one layer has 4 blocks. For a 3 cm cube, you need three layers. This gives 27 blocks.",
+    key_points: ["Cube sides are equal and meet at 90 degrees."], key_terms: [], misconception: "",
+    reteach: "Look at a 2 cm cube. It has two layers. That is 4 blocks in one layer. Total is 8. Now look at a 3 cm cube. There are three layers. 9 plus 9 plus 9 is 27.",
+    check: { question: "How many 1 cm cubes make a 4 cm cube, and why is the number 64?", answer: "It takes 64 cubes because each of the 4 layers has 16 cubes.",
+      easier: { question: "How many 1 cm cubes are in one layer of a 3 cm cube?", answer: "There are 9 cubes in one layer." } },
+  } as any;
+  const s = { plan: { steps: [step, step] }, step: 0, attempts: 1, phase: "check", asked: 1, correct: 0, weak: [], style: "text", topics: [], topicIndex: 0 } as any;
+  it("the question does not hold its answer", () => assert.equal(L.checkQuestion(step), "How many 1 cm cubes make a 4 cm cube? How do you know?"));
+  it("the first question answered late is right", () => {
+    assert.ok(L.mainAnswered(s, "64 becos 16 and 16 and 16 and 16"));
+    for (const no of ["9", "is it 64?", "not 64", "27"]) assert.ok(!L.mainAnswered(s, no), no);
+    assert.ok(!L.mainAnswered({ ...s, attempts: 0 }, "64"));
+  });
+  it("a hint is about the open question and keeps the answer back", () => {
+    assert.match(L.hintFor(s).say, /For a 3 cm cube, you need three layers\./);
+  });
+  it("understood, next moves on", () => {
+    for (const t of ["I understood.. next..", "I understood. Next.", "Yes, next step.", "got it next", "I understand, go to next"]) assert.equal(L.lessonCommand(t), "next", t);
+    for (const t of ["I understood", "yes 4", "the next number is 8"]) assert.notEqual(L.lessonCommand(t), "next", t);
+  });
+  it("explain again is another way, say that again the same words", () => {
+    const first = { ...s, attempts: 0, style: undefined };
+    assert.match(L.repeatStep(first, "explain again please").say, /^Sure\. Look at a 2 cm cube/);
+    assert.match(L.repeatStep(first, "can you say that again").say, /^Sure\. To make a 2 cm cube/);
+  });
+  it("explain again is laid out", () => {
+    const say = L.repeatStep(s).say;
+    assert.match(say, /^\*\*Look at a 2 cm cube\.\*\*\n- It has two layers\./);
+    assert.match(say, /\n\n\*\*Now look at a 3 cm cube\.\*\*\n- There are three layers\. 9 \+ 9 \+ 9 = 27\./);
+    assert.ok(!/\*\*/.test(L.repeatStep({ ...s, style: undefined }).say));
+  });
+});
+
+describe("named parts of a topic (2027-01-02)", () => {
+  const divided = (style: "speech" | "text"): LessonState => {
+    const p = {
+      ...payload,
+      plan: {
+        ...payload.plan!,
+        hook: "Which lockers stay open?",
+        hook_setup: "There are 100 closed lockers.",
+        steps: [step(1), step(2), step(3), step(4)],
+        parts: [
+          { title: "The locker puzzle", key: "t::a", first: 0, count: 2, remember: "Open lockers have an odd count" },
+          { title: "What is a square root?", key: "t::b", first: 2, count: 2, remember: "" },
+        ],
+      },
+    } as TopicLessonPayload;
+    return startLesson(p, style)!;
+  };
+
+  it("opens with the parts, only the first one spread out, and tells the story before asking", () => {
+    const say = openingOutcome(divided("text"), null).say;
+    assert.match(say, /\*\*Part 1: The locker puzzle\*\*\n- 1\. /);
+    assert.match(say, /\*\*Part 2: What is a square root\?\*\* · 2 steps/);
+    assert.ok(say.indexOf("There are 100 closed lockers.") < say.indexOf("Which lockers stay open?"));
+    const spoken = openingOutcome(divided("speech"), null).say;
+    assert.match(spoken, /The parts are: 1\. The locker puzzle\. 2\. What is a square root\./);
+    assert.doesNotMatch(spoken, /\*|👉|✅/);
+  });
+
+  it("says when a part is done and saves it once; a missed part needs practice", () => {
+    let s: LessonState = { ...afterHook(divided("text")).state!, askFirstPending: false };
+    let out = afterCheck(s, "CORRECT", "x");
+    assert.equal(out.parts, undefined);
+    s = { ...advanceStep(out.state!, "").state!, askFirstPending: false };
+    out = afterCheck(s, "CORRECT", "x");
+    assert.match(out.say, /\*\*Part 1 is done: The locker puzzle\.\*\* Remember: Open lockers have an odd count\./);
+    assert.match(out.say, /Shall we start part 2, What is a square root, or/);
+    assert.deepEqual(out.parts, [{ key: "t::a", weak: false }]);
+    const on = advanceStep(out.state!, "Great.");
+    assert.equal(on.parts, undefined); // already saved
+    assert.match(on.say, /Part 2: \*\*What is a square root\?\*\*\n\n### Step 3 of 4/);
+    const missed = advanceStep({ ...s, weak: [s.step] }, "Okay.");
+    assert.deepEqual(missed.parts, [{ key: "t::a", weak: true }]);
+    assert.match(missed.say, /practise this part once more/);
+  });
+
+  it("goes to a part by number or name, and leaves steps and questions alone", () => {
+    const s = divided("text");
+    for (const m of ["go to part 2", "part two", "teach me what is a square root", "explain square root", "explain part 2 please"]) assert.equal(partAsked(s, m), 2, m);
+    for (const m of ["go to step 2", "what is a square root?", "start topic 2", "part 9", "I can't say that"]) assert.equal(partAsked(s, m), null, m);
+    const at = goToPart(s, 2);
+    assert.deepEqual([at.state!.step, at.state!.phase], [2, "check"]);
+    assert.match(at.say, /^Okay, let's go to part 2\./);
+    assert.equal(openingOutcome(s, null, 2).state!.step, 2);
+    // Parts jumped over are not reported as done.
+    assert.equal(afterCheck({ ...at.state!, askFirstPending: false }, "CORRECT", "x").parts, undefined);
+  });
+
+  it("lists every step of every part, and where the student is", () => {
+    const s: LessonState = { ...afterHook(divided("text")).state!, step: 2, finished: [0, 1] };
+    const say = listStepsOutcome(s).say;
+    assert.match(say, /Part 1: The locker puzzle\*\* \(done\)/);
+    assert.match(say, /- \*\*3\. .*\(you are here\)/);
+    assert.match(say, /- 4\. /);
+  });
+
+  it("a lesson without parts reads as before", () => {
+    assert.match(openingOutcome(startLesson(payload, "text")!, null).say, /Teaching steps/);
+    assert.equal(lessonCard(startLesson(payload)!).part, undefined);
   });
 });

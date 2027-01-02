@@ -33,5 +33,9 @@ export interface ITTSProvider {
     text: string,
     accessToken?: string,
     rateOffset?: number,
-  ): Promise<{ pcm: Float32Array; sampleRate: number }>;
+    /** Resolve with the first sound; the remaining audio follows in `rest`. */
+    stream?: boolean,
+  ): Promise<SpokenAudio>;
 }
+
+export type SpokenAudio = { pcm: Float32Array; sampleRate: number; rest?: AsyncIterable<Float32Array> };

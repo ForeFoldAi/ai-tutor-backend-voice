@@ -47,3 +47,7 @@ test("a result followed by more working is left alone", () => {
   }
   assert.equal(f("3 × 4 = 11."), "3 × 4 = 12.");
 });
+
+test("a power after the equals sign is not the result", () => {
+  for (const ok of ["5⁰ = 5¹ ÷ 5¹ = 1", "49³ = 7⁶", "2³ = 2¹ × 2² = 2 × 4 = 8", "6³ = 6² × 6¹ = 36 × 6 = 216"]) assert.equal(f(ok), ok, ok);
+});

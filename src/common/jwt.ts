@@ -35,6 +35,20 @@ export async function tokenAcceptedByApi(token: string): Promise<boolean> {
   }
 }
 
+/** Whether this tutor teaches this student. FastAPI owns that rule; any doubt means no. */
+export async function tutorHasStudent(token: string, studentId: string): Promise<boolean> {
+  if (!/^\d+$/.test(studentId)) return false;
+  try {
+    const res = await fetch(`${config.tutorApiUrl}/auth/tutor/students/${studentId}/profile`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function bearerToken(header?: string): string | null {
   if (!header) return null;
   const [kind, token] = header.split(" ");

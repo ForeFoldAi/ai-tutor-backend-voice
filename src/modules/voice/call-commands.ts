@@ -33,6 +33,10 @@ const TRAILING_STOP = new RegExp(String.raw`[,.!?;]+\s*${HALT}(?:[\s,]+please)?[
 /** Said when the student stops the tutor: short, so the floor goes straight back to them. */
 export const STOP_LINE = "Okay, I'm listening.";
 
+/** "Wait, I want to drink water": a break needs no answer and no lesson question thrown after it. */
+const BREAK = /^(?!.*\b(?:why|what|how|when|much|should)\b)(?:[a-z' ]{0,20}[,.]?\s+)?(?:i|can i|may i)\s+(?:(?:want|need|have|am going|will)\s+(?:to\s+)?)?(?:go\s+(?:to|for)\s+)?(?:drink(?:\s+(?:some|a little))?\s+water|(?:the\s+|a\s+)?(?:toilet|washroom|bathroom|restroom|break)|(?:take|have)\s+a\s+break)[.!?]*$/i;
+const BREAK_LINE = "Sure, take your time. Tell me when you are back.";
+
 /** The question without a "stop"/"wait" the student tacked on after it; unchanged otherwise. */
 export function stripTrailingStop(utterance: string): string {
   const t = (utterance || "").trim();
@@ -57,6 +61,7 @@ export function callCommand(utterance: string, currentOffset = 0): CallCommand |
   }
   if (NORMAL.test(t)) return { kind: "rate", offset: 0, line: "Okay, back to my normal speed." };
   if (REPEAT.test(t)) return { kind: "repeat" };
+  if (BREAK.test(t)) return { kind: "stop", line: BREAK_LINE };
   if (STOP.test(t)) return { kind: "stop", line: STOP_LINE };
   return null;
 }

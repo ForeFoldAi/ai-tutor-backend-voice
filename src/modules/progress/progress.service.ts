@@ -102,15 +102,27 @@ export class ProgressService implements OnModuleInit {
   }
 
   /** Analytics only — a database hiccup must never replace the student's answer with an error. */
-  async recordMessage(conversationId: string, role: string, content: string): Promise<void> {
-    if (!this.pool) return;
+  async recordMessage(conversationId: string, role: string, content: string): Promise<string | null> {
+    if (!this.pool) return null;
     try {
-      await this.pool.query(
-        `INSERT INTO rtc_conversation_messages (conversation_id, role, content) VALUES ($1,$2,$3)`,
+      const { rows } = await this.pool.query(
+        `INSERT INTO rtc_conversation_messages (conversation_id, role, content) VALUES ($1,$2,$3) RETURNING id`,
         [conversationId, role, content.slice(0, 8000)],
       );
+      return rows[0]?.id ?? null;
     } catch (err) {
       this.log.warn(`recordMessage skip: ${err}`);
+      return null;
+    }
+  }
+
+  /** The student cut the answer short after it was saved: keep only what they heard. */
+  async updateMessage(id: string, content: string): Promise<void> {
+    if (!this.pool) return;
+    try {
+      await this.pool.query(`UPDATE rtc_conversation_messages SET content=$2 WHERE id=$1`, [id, content.slice(0, 8000)]);
+    } catch (err) {
+      this.log.warn(`updateMessage skip: ${err}`);
     }
   }
 
@@ -187,20 +199,19 @@ export class ProgressService implements OnModuleInit {
     return rows;
   }
 
-  /** With studentId, only that student's conversation is returned (empty otherwise). */
-  async conversationMessages(conversationId: string, studentId?: string) {
+  /** The student a conversation belongs to, or null when unknown. */
+  async conversationOwner(conversationId: string): Promise<string | null> {
+    if (!this.pool) return null;
+    const { rows } = await this.pool.query(
+      `SELECT student_id FROM rtc_voice_sessions WHERE conversation_id=$1 LIMIT 1`,
+      [conversationId],
+    );
+    return rows[0]?.student_id ?? null;
+  }
+
+  /** Callers check who may read it first. */
+  async conversationMessages(conversationId: string) {
     if (!this.pool) return [];
-    if (studentId !== undefined) {
-      const { rows } = await this.pool.query(
-        `SELECT m.role, m.content, m.created_at FROM rtc_conversation_messages m
-         WHERE m.conversation_id=$1
-           AND EXISTS (SELECT 1 FROM rtc_voice_sessions s
-                       WHERE s.conversation_id=m.conversation_id AND s.student_id=$2)
-         ORDER BY m.id ASC LIMIT 200`,
-        [conversationId, studentId],
-      );
-      return rows;
-    }
     const { rows } = await this.pool.query(
       `SELECT role, content, created_at FROM rtc_conversation_messages
        WHERE conversation_id=$1 ORDER BY id ASC LIMIT 200`,

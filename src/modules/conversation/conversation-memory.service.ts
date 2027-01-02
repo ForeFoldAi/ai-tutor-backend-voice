@@ -55,6 +55,8 @@ export type VoiceSession = {
    * "lesson" teaches the topic any question is about. Unset = guess from the wording.
    */
   replyMode?: ReplyMode;
+  /** Card tutor: the card the child is on and what they have shown they know. Written by FastAPI only. */
+  cards?: Record<string, unknown>;
 };
 
 const key = (id: string) => `voice:rtc:${id}`;
@@ -136,6 +138,11 @@ export class ConversationMemoryService implements OnModuleDestroy {
       if (this.redisFailures >= MAX_REDIS_FAILURES) this.disableRedis(String(err));
       return null;
     }
+  }
+
+  /** Forget the in-process copy; Redis still has it. Without Redis this is the only copy, so keep it. */
+  evict(id: string): void {
+    if (this.redis) this.mem.delete(id);
   }
 
   async drop(id: string): Promise<void> {

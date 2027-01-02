@@ -15,7 +15,7 @@ import { readFileSync } from "fs";
 import WebSocket from "ws";
 
 const token = readFileSync(process.argv[2], "utf8").trim();
-const ws = new WebSocket(`ws://127.0.0.1:8080/rtc/voice?token=${encodeURIComponent(token)}`);
+const ws = new WebSocket(`ws://127.0.0.1:8080/rtc/voice`);
 ws.binaryType = "arraybuffer";
 
 let pcmFrames = 0;
